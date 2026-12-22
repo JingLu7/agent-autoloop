@@ -54,10 +54,39 @@ export async function poll(repo: string, dispatch = false) {
   // The repository's name is cut, for each kind on its own, only when the type would pass the protocol's 64 characters.
   const typeOf = (kind: string) =>
     `delivery.${shortName(repo.toLowerCase().replace("/", "."), 54 - kind.length)}.${kind}`;
-  const [delivering, asking, unread] = await Promise.all([
+
+  // 审查退回的 PR：还带着 deliver 标签，但 head 上有 agent-review: failure（审查器列了高/中风险、等处理决定）。
+  // 这类 PR 不会被 unacknowledged 捡到（那个要求摘掉 deliver），交付重跑又会因"这提交审过有问题"直接退出。
+  // 单独发 findings 事件给修复 agent：按 head sha 去重，修完推新提交后 sha 变了会自然重发。
+  const findings = async () => {
+    const issues = await pagesTogether(repo, "issues?state=all&labels=deliver&per_page=100");
+    const prs = await Promise.all(
+      issues.filter((issue) => issue.pull_request).map((issue) => readTogether(repo, `pulls/${issue.number}`)),
+    );
+    const open = prs.filter((pr) => pr.state === "open" && !pr.merged_at);
+    const statuses = await Promise.all(
+      open.map((pr) => readTogether(repo, `commits/${pr.head.sha}/status?per_page=100`)),
+    );
+    return open
+      .map((pr, index) => {
+        const failure = statuses[index].statuses?.find(
+          (item: any) => item.context === "agent-review" && item.state === "failure",
+        );
+        if (!failure) return null;
+        return {
+          id: `${repo}#${pr.number}:findings:${pr.head.sha}`,
+          type: typeOf("findings"),
+          subject: `${repo}#${pr.number}`,
+          link: pr.html_url as string,
+        };
+      })
+      .filter((event) => event !== null);
+  };
+  const [delivering, asking, unread, found] = await Promise.all([
     labelled("deliver"),
     labelled("ask-owner"),
     dispatch ? unacknowledged() : [],
+    dispatch ? findings() : [],
   ]);
   const events = pendingEvents(repo, [...delivering, ...asking]);
   if (!dispatch) return events;
@@ -65,7 +94,7 @@ export async function poll(repo: string, dispatch = false) {
     ...event,
     type: typeOf(event.type === "pull_request.labeled" ? "pr" : "issue"),
   }));
-  return [...pending, ...unread];
+  return [...pending, ...unread, ...found];
 }
 
 if (import.meta.main) {
