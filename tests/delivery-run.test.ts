@@ -342,6 +342,12 @@ test("a long repository name gives every polled event a type within the protocol
         { number: 3, state: "open" },
       ],
       [`repos/${repo}/issues?state=all&labels=ask-owner&per_page=100${order}`]: [],
+      // findings()（dispatch 模式）另发一次不带 order 的 deliver 列表，并查每个开放 PR 的状态。
+      [`repos/${repo}/issues?state=all&labels=deliver&per_page=100`]: [
+        { number: 1, pull_request: {} },
+        { number: 3, state: "open" },
+      ],
+      [`repos/${repo}/commits/aaa/status?per_page=100`]: { raw: JSON.stringify({ statuses: [] }) },
       [`repos/${repo}/issues/1/events?per_page=100`]: [{ event: "labeled", id: 8, label: { name: "deliver" } }],
       [`repos/${repo}/issues/3/events?per_page=100`]: [{ event: "labeled", id: 9, label: { name: "deliver" } }],
       [`repos/${repo}/pulls/1`]: { state: "open", head: { sha: "aaa" } },
