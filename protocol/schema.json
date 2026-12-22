@@ -600,7 +600,7 @@
           "minimum": 1
         },
         "kind": {
-          "enum": ["ask", "notice"]
+          "enum": ["ask", "notice", "decided"]
         },
         "state": {
           "enum": ["open", "decided", "done", "closed"]
@@ -681,6 +681,13 @@
           "properties": {
             "kind": {
               "const": "notice"
+            }
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "decided"
             }
           }
         }

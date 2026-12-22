@@ -218,14 +218,16 @@ function createCard(draft: Draft, spec: Row, thread?: { rule: string; lane: stri
   const match = { key: spec.key, ...thread, ...(!spec.once && { state: "open" }) };
   const [existing] = rows(draft.view, "cards", match, 1, true);
   if (existing) return { card: existing.id, duplicate: true };
-  const { once, run, options, fyi, quiet, ...fields } = spec;
+  const { once, run, options, fyi, quiet, decided, ...fields } = spec;
   const stored = {
     run_id: run ?? null,
     options: JSON.stringify(options ?? []),
     fyi: fyi ? 1 : 0,
     quiet: quiet ? 1 : 0,
   };
-  const state = fyi ? { state: "closed", closed_at: draft.at } : { state: "open" };
+  // A decided record is an audit entry, not a question: closed as it's made, so it never blocks or notifies, and a
+  // repeat of the same decision in a retry doesn't pile up. The owner reads it under recentCards in /v1/state.
+  const state = fyi || decided ? { state: "closed", closed_at: draft.at } : { state: "open" };
   const card = add(draft, "cards", { ...fields, ...stored, ...state, created_at: draft.at });
   return { card: card.id, duplicate: false };
 }
@@ -329,13 +331,17 @@ function cardFromReceipt(draft: Draft, run: Row, kind: string, card: Row) {
   const name = card.key ?? digest(`${card.title}\n${card.text}`).slice(0, 32);
   const session = draft.view.get("runs", run.id)!.session;
   const fyi = kind === "notice" && card.fyi === true;
+  // A decided record is an audit entry, not a question: it is made closed, like an FYI, so it never blocks or notifies.
+  const decided = kind === "decided";
   const quiet = kind === "notice" && ruleNamed(draft, run.rule)?.tell === "never";
   const origin = { source: sourceOf(draft.view, run.id), agent: run.agent, session, run: run.id };
   const key = `thread:${run.rule}:${run.lane}:${name}`;
-  // Closed as it's made, nothing open stops it coming again: a run trying again says it once.
+  // Closed as it's made, nothing open stops it coming again: a run trying again says it once. A decided record dedups on
+  // its thread alone: a retry is a new run, and the decision it repeats is already on the record.
   if (fyi && rows(draft.view, "cards", { key, run_id: run.id }, 1).length) return;
+  if (decided && rows(draft.view, "cards", { key }, 1).length) return;
   // Keep the stored key for existing cards. Colons can occur in any part, so compare the thread separately too.
-  const spec = { ...card, hops: hopsOf(draft, run), key, kind, fyi, quiet, ...threadOf(run), ...origin };
+  const spec = { ...card, hops: hopsOf(draft, run), key, kind, fyi, quiet, decided, ...threadOf(run), ...origin };
   createCard(draft, spec, { rule: run.rule, lane: run.lane });
 }
 
@@ -597,6 +603,7 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
   }
   for (const ask of result.ask ?? []) cardFromReceipt(draft, run, "ask", ask);
   for (const notice of result.notice ?? []) cardFromReceipt(draft, run, "notice", notice);
+  for (const item of result.decided ?? []) cardFromReceipt(draft, run, "decided", item);
   if (rule?.tell === "always" && result.outcome === "done") {
     const once = { fyi: true, once: true, ...threadOf(run), source: sourceOf(draft.view, id), run: id };
     notify(draft, `run:${id}:done`, run.rule, summary, once);

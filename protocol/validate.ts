@@ -12,6 +12,8 @@ export const DELIVERY_REF = 500;
 export type Later = { key: string; at?: string; about?: string; cancel?: boolean };
 export type Ask = { title: string; text: string; options: string[]; recommend?: number; about?: string; key?: string };
 export type Notice = { title: string; text: string; key?: string; fyi?: boolean };
+/** A decision the Agent made itself outside the red lines: what it chose and why, for the owner's audit. */
+export type Decided = { title: string; text: string; key?: string };
 export type Usage = { input?: number; output?: number; cached?: number; cost?: number };
 
 /** Missing figures stay missing: zero is a price or token count that was actually reported. */
@@ -32,6 +34,8 @@ export type Result = {
   usage?: Usage;
   ask?: Ask[];
   notice?: Notice[];
+  /** Decisions the Agent made on its own, outside the red lines: recorded for the owner to audit, never blocking. */
+  decided?: Decided[];
   resolve?: { card: number; reason: string }[];
   later?: Later[];
   events?: EventInput[];
@@ -152,6 +156,9 @@ const validNotice = (notice: Item) =>
   optional(notice.key, 100) &&
   (notice.fyi === undefined || typeof notice.fyi === "boolean");
 
+const validDecided = (item: Item) =>
+  only(item, ["title", "text", "key"]) && text(item.title, 200) && text(item.text, 4000) && optional(item.key, 100);
+
 const validResolve = (item: Item) =>
   only(item, ["card", "reason"]) &&
   Number.isSafeInteger(item.card) &&
@@ -188,6 +195,7 @@ export function parseResult(input: unknown): Result {
       "usage",
       "ask",
       "notice",
+      "decided",
       "resolve",
       "later",
       "events",
@@ -209,6 +217,7 @@ export function parseResult(input: unknown): Result {
     throw new InputError("ask 每一项要有 title、text 和 2 到 5 个 options，recommend 是其中一个的序号，最多 5 项");
   }
   if (!listOf(result.notice, 10, validNotice)) throw new InputError("notice 每一项要有 title 和 text，最多 10 项");
+  if (!listOf(result.decided, 20, validDecided)) throw new InputError("decided 每一项要有 title 和 text，最多 20 项");
   if (!listOf(result.resolve, 50, validResolve)) {
     throw new InputError("resolve 每一项要有卡片编号和 1000 字以内的核实依据，最多 50 项");
   }

@@ -822,6 +822,28 @@ test("a receipt FYI is deliverable for one day even though it starts closed", ()
   assert.equal(nextCard("plain", at(24 * 60 + 1)), null);
 });
 
+test("a decided record is made closed: it never waits on the owner, never reaches a channel, and a retry says it once", () => {
+  clean();
+  ingest("app", note(1), at(0));
+  const job = claim("w1", at(0))!;
+  const decided = [{ title: "本轮不做 git 提交", text: "改动已留在工作区，等下一轮一起提交。" }];
+  finish(job.run, job.token, { outcome: "done", decided }, at(1));
+  const [made] = all<any>("SELECT id, kind, state, closed_at FROM cards WHERE kind = 'decided'");
+  assert.deepEqual([made.kind, made.state], ["decided", "closed"]);
+  assert.equal(made.closed_at, new Date(at(1)).toISOString());
+  // It is an audit entry, not a question: it never joins what waits on the owner, nor a channel's queue.
+  const state = stateOf(at(1));
+  assert.equal(state.totals.attention, 0);
+  assert.deepEqual(state.cards, []);
+  assert.equal(nextCard("chat", at(1)), null);
+  // A retry of the round says the same decision once: the closed record stays, no second one piles up.
+  ingest("app", note(1, "followup"), at(2));
+  const again = claim("w1", at(2))!;
+  finish(again.run, again.token, { outcome: "done", decided }, at(3));
+  assert.equal(all("SELECT id FROM cards WHERE kind = 'decided'").length, 1);
+  assert.equal(stateOf(at(3)).totals.attention, 0);
+});
+
 for (const fyi of [undefined, false, true]) {
   test(`tell never keeps receipt notices quiet with fyi=${fyi} while questions still arrive`, () => {
     clean();
