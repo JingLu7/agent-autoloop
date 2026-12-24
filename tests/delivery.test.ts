@@ -1353,3 +1353,48 @@ test("withMergeLock leaves review, initial check and Ship outside the per-repo l
     "live:locked=false",
   ]);
 });
+
+test("check and release wait for a replacement after a long unassigned cancellation, without accepting it", async () => {
+  const { io } = fixture();
+  const time = Date.parse("2026-01-10T10:00:00Z");
+  let now = time;
+  io.now = () => now;
+  const cancelled = {
+    ...run(42, "merged", "completed", "cancelled"),
+    updated_at: new Date(time).toISOString(),
+    run_attempt: 1,
+  };
+  const job = {
+    name: "check",
+    status: "completed",
+    conclusion: "cancelled",
+    runner_id: 0,
+    runner_name: "",
+    steps: [],
+    created_at: new Date(time - 360000).toISOString(),
+    completed_at: cancelled.updated_at,
+  };
+  io.api = async (path) =>
+    path.includes("/jobs")
+      ? { jobs: [job], total_count: 1 }
+      : { workflow_runs: [{ ...cancelled, event: path.includes("pull_request") ? "pull_request" : "push" }] };
+  io.wait = async () => {
+    throw new Error("still waiting");
+  };
+  assert.equal(await fullCheck("merged", config, io), "waiting");
+  await assert.rejects(() => waitLive("merged", config, io), /still waiting/);
+  job.runner_id = 17;
+  assert.equal(await fullCheck("merged", config, io), "failed");
+  await assert.rejects(() => waitLive("merged", config, io), DeliveryRefusal);
+  job.runner_id = 0;
+  now += 181000;
+  assert.equal(await fullCheck("merged", config, io), "failed");
+  await assert.rejects(() => waitLive("merged", config, io), DeliveryRefusal);
+  now = time;
+  io.wait = async () => {
+    Object.assign(cancelled, { run_attempt: 2, conclusion: "success" });
+    job.conclusion = "success";
+  };
+  assert.equal((await waitLive("merged", config, io))?.phase, "live");
+  assert.equal(await fullCheck("merged", config, io), "passed");
+});

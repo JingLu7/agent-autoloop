@@ -138,6 +138,28 @@ function strandedGate(gate: any, jobs: any[], total: number, now: number) {
   return samePool;
 }
 
+// Queue recovery can briefly leave the old attempt cancelled before its
+// replacement appears. Only wait for that gap. Never start a run or accept a
+// cancellation, an incomplete job list, or an unsuccessful replacement.
+async function awaitingReplacement(io: DeliveryIO, run: any, page?: { jobs: any[]; total_count: number }) {
+  const age = (io.now?.() ?? Date.now()) - Date.parse(run.updated_at);
+  if (run.conclusion !== "cancelled" || run.run_attempt !== 1 || !(age >= 0 && age < 180000)) return false;
+  const { jobs, total_count } = page ?? (await io.api(`actions/runs/${run.id}/attempts/1/jobs?per_page=100`));
+  if (!Array.isArray(jobs) || jobs.length !== total_count || !jobs.some((j) => j.conclusion === "cancelled"))
+    return false;
+  return jobs.every(
+    (j) =>
+      j.status === "completed" &&
+      (["success", "skipped"].includes(j.conclusion) ||
+        (j.conclusion === "cancelled" &&
+          (j.runner_id === 0 || j.runner_id === null) &&
+          !j.runner_name &&
+          Array.isArray(j.steps) &&
+          j.steps.length === 0 &&
+          Date.parse(j.completed_at) - Date.parse(j.created_at) >= 300000)),
+  );
+}
+
 export async function fullCheck(
   head: string,
   config: Settings,
@@ -151,6 +173,7 @@ export async function fullCheck(
   if (!run || run.id <= after) return now - startedAt > STALL ? "stalled" : "waiting";
   const { jobs, total_count } = await io.api(`actions/runs/${run.id}/jobs?filter=latest&per_page=100`);
   const required = jobs.filter((candidate: any) => candidate.name === job || candidate.name.startsWith(`${job} (`));
+  if (run.status === "completed" && (await awaitingReplacement(io, run, { jobs, total_count }))) return "waiting";
   if (!required.length)
     return run.status !== "completed" && now - Date.parse(run.created_at) > STALL ? "stalled" : "waiting";
   if (run.status === "completed" && run.conclusion !== "success") return "failed";
@@ -192,7 +215,7 @@ export async function waitLive(merged: string, config: Settings, io: DeliveryIO,
           return { phase: "docs_only" as const, ship: run.id as number, release: live.release };
       }
     }
-    if (newest?.status === "completed" && newest.conclusion !== "success") {
+    if (newest?.status === "completed" && newest.conclusion !== "success" && !(await awaitingReplacement(io, newest))) {
       throw new DeliveryRefusal(`已经合并，发布没有通过：${newest.html_url}。修复发布后重交原改动。`, head);
     }
     await io.wait();
