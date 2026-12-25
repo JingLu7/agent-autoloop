@@ -2,7 +2,8 @@
 // to stop hands in a failure and is queued again, so it starts again minutes later, or loses the reason it gave; the card saying it will try again stays
 // open once it's stopped, and needs clearing by hand; after a rule stops running in parallel, an answer or a due check starts a
 // run on another thread, whose context has neither the answer nor the check, so the question is never really answered;
-// colons in a subject and a card key make one thread's open question suppress another thread's.
+// colons in a subject and a card key make one thread's open question suppress another thread's; a card from a rule without
+// parallel or from a direct tell carries a lane as if it were one matter's, instead of an empty string.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -189,5 +190,21 @@ test("a due check comes back to its thread, after the rule stopped running in pa
     ["看看"],
   );
   it.act("finish", next.run, next.token, { outcome: "done", summary: "查过了" });
+  it.check();
+});
+
+test("a card from a rule without parallel and a direct tell keep an empty lane", () => {
+  const it = hub();
+  it.act("rules", notParallel());
+  it.act("ingest", "app", feedback);
+  const job = it.act("claimNext", "w1", "c1");
+  const ask = { title: "选一个", text: "选哪个？", options: ["甲", "乙"] };
+  it.act("finish", job.run, job.token, { outcome: "done", ask: [ask] });
+  const told = it.act("tell", "source:app:empty-lane", "应用", "直接通知");
+  const cards = it.cards();
+  const asked = cards.find((card) => card.kind === "ask")!;
+  const notice = cards.find((card) => card.id === told.card)!;
+  assert.equal(asked.lane, "");
+  assert.equal(notice.lane, "");
   it.check();
 });
