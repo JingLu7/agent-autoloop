@@ -171,7 +171,7 @@ export function cardView(card: Row, env: Environment, ref: string | null = null,
 
 export function jobOf(view: View, run: Row, env: Environment): Job {
   const rules = configuration(view, run.rules_version);
-  const { name, cwd, skill, prompt, title, emits, tags } = ruleOf(rules, run.rule)!;
+  const { name, cwd, skill, prompt, title, emits, tags, doneRequiresReceipt } = ruleOf(rules, run.rule)!;
   const { maxActive: _maxActive, fallback: _fallback, ...agent } = rules.agents[run.agent];
   const events = eventsOf(view, run.id);
   const eventIds = events.map((event) => event.id);
@@ -194,7 +194,7 @@ export function jobOf(view: View, run: Row, env: Environment): Job {
     run: run.id,
     token: credential(env, "run", run.id, run.issued),
     attempt: run.attempts + 1,
-    rule: { name, cwd, skill, prompt, title, emits },
+    rule: { name, cwd, skill, prompt, title, emits, doneRequiresReceipt },
     agent: { ...agent, id: run.agent },
     session: run.session ?? run.resume,
     askFirst: rules.askFirst,

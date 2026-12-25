@@ -149,14 +149,26 @@ export default {
 
 let nextRun = 1;
 const job = (
-  over: { use?: string; command?: string[]; session?: string | null; timeout?: number; cwd?: string } = {},
+  over: {
+    use?: string;
+    command?: string[];
+    session?: string | null;
+    timeout?: number;
+    cwd?: string;
+    doneRequiresReceipt?: boolean;
+  } = {},
 ) => ({
   run: nextRun++,
   token: `token-${nextRun}`,
   attempt: 1,
   session: over.session ?? null,
   askFirst: ["删数据"],
-  rule: { name: "意见", cwd: over.cwd ?? folder, prompt: "按手册做。" },
+  rule: {
+    name: "意见",
+    cwd: over.cwd ?? folder,
+    prompt: "按手册做。",
+    ...(over.doneRequiresReceipt ? { doneRequiresReceipt: true } : {}),
+  },
   agent: {
     id: "a",
     name: "甲",
@@ -680,6 +692,35 @@ test("a receipt that stays unreadable is given up on: the run ends on its first 
   const p = worker(plain);
   await until(p, () => plain.results.length === 1);
   assert.match(plain.results[0].notice[0].title, /回执读不懂/);
+});
+
+test("a rule that requires a receipt sends a done-without-one back to be rewritten, and a miss is a failure", async () => {
+  const hub = fakeHub();
+  // Turn 1 does the work and ends on a plain line with no receipt; the repair turns also give none.
+  const noReceipt = said("needs-receipt-missing", `session=s-3\n设计基本清楚了，再确认几个细节：\n`);
+  const script = `echo x >> "${folder}/needs-receipt-tries.txt"; cat "${noReceipt}"`;
+  hub.jobs.push(job({ use: "scripted", command: [script], doneRequiresReceipt: true }));
+  const w = worker(hub);
+  await until(w, () => hub.results.length === 1);
+  assert.equal(
+    readFileSync(join(folder, "needs-receipt-tries.txt"), "utf8").trim().split("\n").length,
+    3,
+    "the first try and two repair asks",
+  );
+  assert.equal(hub.results[0].outcome, "failed", "a done with no receipt is not handed in as done");
+  assert.match(hub.results[0].error!, /没有附回执|没附回执|缺回执/);
+  assert.match(hub.results[0].notice[0].title, /回执/);
+});
+
+test("a rule that doesn't require a receipt still ends a plain done line as done", async () => {
+  const hub = fakeHub();
+  const plain = said("no-receipt-needed", `session=s-4\n修好了首页的数字\n`);
+  hub.jobs.push(job({ use: "scripted", command: [`cat "${plain}"`] }));
+  const w = worker(hub);
+  await until(w, () => hub.results.length === 1);
+  assert.equal(hub.results[0].outcome, "done");
+  assert.equal(hub.results[0].summary, "修好了首页的数字");
+  assert.equal(hub.results[0].notice, undefined, "nothing is asked of a rule that didn't require a receipt");
 });
 
 test("a session that can't be gone on in starts a new one, once", async () => {

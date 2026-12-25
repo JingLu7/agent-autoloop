@@ -26,7 +26,7 @@ import { commandLine, processCommand } from "../host/command.ts";
 import type { Job } from "../protocol/job.ts";
 import { addUsage, dateTime, type Notice, type Result } from "../protocol/validate.ts";
 import { adapterFor, type Adapter, type Reading, type Turn, type Usage } from "./agents.ts";
-import { fit, promptFor, readMessage, repairPrompt, resultFrom } from "./contract.ts";
+import { fit, missingReceiptPrompt, promptFor, readMessage, repairPrompt, resultFrom } from "./contract.ts";
 import { loadUsage, saveUsage, usageDelta } from "./usage.ts";
 
 const RUNS = path.join(HOME, "worker", "runs");
@@ -469,6 +469,25 @@ export function createWorker({
     endWith(entry, { ...result, notice: [...(result.notice ?? []), notice] });
   }
 
+  /** A rule that requires a receipt got a done with none, and the asks didn't bring one: that is a failure, not work done.
+   * The first line still stands as the summary of what went wrong, so the retry can see what the round was doing. */
+  function failMissingReceipt(entry: Entry, adapter: Adapter, summary: string | undefined) {
+    const known = entry.session && { session: entry.session };
+    const usage = entry.usage && { usage: entry.usage };
+    const notice: Notice = {
+      title: `「${entry.job.rule.name}」这一轮没附回执`,
+      text: `这条规则要求每一轮都附回执，这一轮没有，按没跑成交回（会重派）。它最后说：${summary ?? "（没说话）"}。`,
+    };
+    endWith(entry, {
+      outcome: "failed",
+      error: fit("要求附回执的一轮没有附回执", 500),
+      ...(summary && { summary: fit(summary, 500) }),
+      ...known,
+      ...usage,
+      notice: [notice],
+    });
+  }
+
   /**
    * The session a run is in when its CLI hasn't said. The one made up after the old one couldn't be gone on in counts once
    * that run has started: a CLI that never got going, or one that names its own sessions, has no such session, and handing
@@ -521,8 +540,26 @@ export function createWorker({
     }
     const message = readMessage(seen.text);
     const { result, problem } = resultFrom(message, { session, usage: entry.usage });
+    // A rule that requires a receipt: a done with none is sent back to have one written, not handed in as done.
+    const needsReceipt =
+      !!entry.job.rule.doneRequiresReceipt && result.outcome === "done" && message.receipt === undefined;
     if (!problem) {
       if (entry.repairs && result.outcome === "failed") return discardReceipt(entry, adapter, result.error!);
+      // Before the repair-with-no-receipt give-up below: a rule that requires one gets its asks first, and a miss is a failure.
+      if (needsReceipt) {
+        if (entry.repairs < REPAIRS && seen.session) {
+          log(`run ${entry.run}: this rule needs a receipt and there is none; asking again`);
+          entry.repairs += 1;
+          entry.resume = seen.session;
+          try {
+            launch(entry, adapter, missingReceiptPrompt());
+            return;
+          } catch (error) {
+            return failMissingReceipt(entry, adapter, result.summary);
+          }
+        }
+        return failMissingReceipt(entry, adapter, result.summary);
+      }
       if (entry.repairs && !message.receipt) return discardReceipt(entry, adapter, "重写时没有附上回执");
       return endWith(entry, result);
     }

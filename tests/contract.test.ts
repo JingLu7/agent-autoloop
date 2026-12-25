@@ -337,3 +337,12 @@ test("asking for a rewrite says not to redo anything", () => {
   assert.match(text, /不是合法的 JSON/);
   assert.match(text, /不要重做/);
 });
+
+test("a rule that requires a receipt says so in the prompt, and one that doesn't is left alone", () => {
+  const withIt = { ...job(), rule: { ...job().rule, doneRequiresReceipt: true } };
+  const text = promptFor(withIt as any, "/tmp/ctx.json");
+  assert.match(text, /这条规则要求每一轮都附回执/, "the rule's requirement is said in force");
+  assert.match(text, /没有回执会被当成没跑成/, "and what a missing receipt costs");
+  const plain = promptFor(job() as any, "/tmp/ctx.json");
+  assert.ok(!plain.includes("这条规则要求每一轮都附回执"), "a rule that doesn't require one isn't told to");
+});
