@@ -25,7 +25,9 @@ const isLink = (file: string) => {
  */
 function resolved(file: string): string | null {
   if (existsSync(file)) return realpathSync(file);
-  const folder = resolved(dirname(file));
+  const parent = dirname(file);
+  if (parent === file) return null;
+  const folder = resolved(parent);
   if (folder === null) return null;
   const path = resolve(folder, basename(file));
   return isLink(path) ? null : path;

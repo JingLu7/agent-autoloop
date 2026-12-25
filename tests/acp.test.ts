@@ -8,7 +8,8 @@
 // session something else has open just now is taken for one the agent refused, so the work is done again in a new one.
 // A U+2028 or U+2029 in anything the agent says, which JSON leaves as it is, cuts the line and ends the turn.
 // With edit access, a link in the folder that goes nowhere, or through such a link, passes for a new file inside it, and
-// writing through it lands outside. A malformed permission location crashes the bridge instead of being refused. Malformed
+// writing through it lands outside. A malformed permission location crashes the bridge instead of being refused, or one
+// on a Windows drive or share that isn't there overflows the stack. Malformed
 // permission options crash the bridge or select an option without a usable id. A permission request that gives only the
 // tool call's id is judged as if it had no kind;
 // what an earlier message said of the call hides what this one says, or a field left empty wipes what was known. A thought
@@ -24,7 +25,7 @@
 // Changing models can replace the thinking levels. Using the old list refuses a valid choice or silently skips it.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -376,6 +377,15 @@ test("ACP chooses only a one-time permission and respects structured kinds and r
     );
   }
   assert.equal(ask("edit", { kind: "other" }).optionId, "no");
+  if (process.platform === "win32") {
+    const missing = [..."ZYXWVUTSRQPONMLKJIHGFEDCBA"].find((d) => !existsSync(`${d}:\\`));
+    assert.ok(missing, "expected an unused Windows drive letter for nonexistent-root check");
+    assert.equal(
+      ask("edit", { kind: "edit", locations: [{ path: `${missing}:\\outside\\secret.txt` }] }).optionId,
+      "no",
+    );
+    assert.equal(ask("edit", { kind: "edit", locations: [{ path: `${missing}:/outside/secret.txt` }] }).optionId, "no");
+  }
   assert.equal(ask("full", { kind: "other" }).optionId, "once");
 });
 
