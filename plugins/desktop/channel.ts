@@ -109,10 +109,15 @@ export default async function desktop({ hub, log, signal }: ChannelContext) {
     }
     try {
       await show(card.rule && card.rule !== card.title ? `${card.title}\n来源：${card.rule}` : card.title, card.kind);
-      await hub.delivered(card.id, card.version, `shown-${card.id}`);
     } catch (error) {
       log(`卡片 ${card.id} 的桌面通知没发出：${error}`);
       await hub.failed(card.id, card.version, String(error)).catch(() => {});
+      continue;
+    }
+    try {
+      await hub.delivered(card.id, card.version, `shown-${card.id}`);
+    } catch (error) {
+      log(`卡片 ${card.id} 已发出，但送达结果没报回中台：${error}`);
     }
   }
 }

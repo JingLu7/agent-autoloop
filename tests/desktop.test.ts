@@ -6,7 +6,8 @@
 // slow notifier freezes the hub, which shares its process; init doesn't set the channel up in both files, or changes a
 // rules file already there; doctor says there's no channel when there is one, or that one reaches you when none does, or
 // says nothing of a channel where anyone can answer; a card that only tells you something is announced as a question.
-// A transient hub failure while acknowledging an update or skipped notification stops the channel before its next card.
+// A transient hub failure while acknowledging an update, skipped notification, or a newly shown card stops the channel
+// before its next card or makes the hub report a notification that was shown as failed.
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -169,6 +170,18 @@ test("a failed update acknowledgement doesn't stop the desktop channel", async (
     ["delivered", 6, 2, "shown-6"],
   ]);
   assert.match(logged.join("\n"), /更新没报回中台.*hub briefly unavailable/);
+});
+
+test("a shown notification whose delivery receipt fails isn't reported as failed", async () => {
+  const fake = standIns();
+  const cards = [base, { ...base, id: 6 }];
+  const { reports, logged } = await deliver(cards, undefined, (id, version) => id === 5 && version === 1);
+  assert.equal(fake.calls().length, 2, "both cards were shown");
+  assert.deepEqual(reports, [
+    ["delivered", 5, 1, "shown-5"],
+    ["delivered", 6, 1, "shown-6"],
+  ]);
+  assert.match(logged.join("\n"), /已发出.*没报回中台.*hub briefly unavailable/);
 });
 
 const marker = join(dir, "ran");

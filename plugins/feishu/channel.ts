@@ -189,9 +189,9 @@ export default async function feishu({ hub, options, log, signal }: ChannelConte
         continue;
       }
       if (!card) continue;
+      let ref = card.ref;
       try {
         const content = JSON.stringify(render(card));
-        let ref = card.ref;
         if (ref) {
           try {
             await updateMessage(ref, content);
@@ -206,10 +206,15 @@ export default async function feishu({ hub, options, log, signal }: ChannelConte
           }
           // The key is the card alone, not its version: a report that got lost must not make a second message.
         } else ref = await sendMessage(`agent-autoloop-card-${card.id}`, content);
-        await hub.delivered(card.id, card.version, ref);
       } catch (error) {
         log(`card ${card.id} not sent: ${error}`);
         await hub.failed(card.id, card.version, String(error)).catch(() => {});
+        continue;
+      }
+      try {
+        await hub.delivered(card.id, card.version, ref);
+      } catch (error) {
+        log(`card ${card.id} sent, but the delivery receipt wasn't reported: ${error}`);
       }
     }
   }

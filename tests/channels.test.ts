@@ -14,7 +14,8 @@
 // the bot lacking a permission isn't sent to sign in again, which can't grant it.
 // Feishu still counting an old connection of the app makes lark-cli refuse every listener for hours: retried every ten
 // seconds, unexplained, that floods the log and hides that clicks aren't arriving; waiting it out mustn't hold up stopping.
-// A transient hub failure while acknowledging an update stops the whole webhook channel before it can take the next card.
+// A transient hub failure while acknowledging an update or a newly sent card stops the whole webhook channel before it can
+// take the next card, or makes the hub report a message that was sent as failed.
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -575,6 +576,102 @@ test("a webhook channel posts words and the link once, and has nothing to do for
     ["delivered", 5, 2, "sent-5"],
     ["failed", 7, 1],
   ]);
+});
+
+test("a sent webhook card isn't reported failed when the hub loses the delivery receipt", async () => {
+  const seen: unknown[] = [];
+  const target = createServer((req, res) => {
+    let text = "";
+    req.on("data", (chunk) => {
+      text += chunk;
+    });
+    req.on("end", () => {
+      seen.push(JSON.parse(text));
+      res.end("ok");
+    });
+  });
+  await new Promise<void>((resolve) => target.listen(0, "127.0.0.1", resolve));
+  const stop = new AbortController();
+  const cards: Card[] = [base, { ...base, id: 6 }];
+  const calls: unknown[][] = [];
+  const logged: string[] = [];
+  const hub = {
+    async nextCard() {
+      if (cards.length) return { card: cards.shift()! };
+      stop.abort();
+      return { card: null };
+    },
+    async delivered(...args: unknown[]) {
+      calls.push(["delivered", ...args]);
+      if (args[0] === 5) throw new Error("hub briefly unavailable");
+      return {};
+    },
+    async failed(...args: unknown[]) {
+      calls.push(["failed", args[0], args[1]]);
+      return {};
+    },
+  };
+  await webhook({
+    hub: hub as any,
+    options: {
+      url: `http://127.0.0.1:${(target.address() as AddressInfo).port}`,
+      body: { msgtype: "text", text: { content: "{text}" } },
+    },
+    log: (line: string) => logged.push(line),
+    signal: stop.signal,
+  });
+  target.close();
+  assert.equal(seen.length, 2, "both cards were posted");
+  assert.deepEqual(calls, [
+    ["delivered", 5, 1, "sent-5"],
+    ["delivered", 6, 1, "sent-6"],
+  ]);
+  assert.match(logged.join("\n"), /sent, but the delivery receipt wasn't reported.*hub briefly unavailable/);
+});
+
+test("feishu: a sent card isn't reported failed when the hub loses the delivery receipt", async () => {
+  const lark = join(dir, "lark-cli-receipt");
+  writeFileSync(
+    lark,
+    `#!/bin/sh
+case "$*" in
+  *"event consume"*) exec sleep 30 ;;
+  *) cat > /dev/null; echo '{"ok":true,"data":{"message_id":"om_5"}}' ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  const stop = new AbortController();
+  const cards: Card[] = [base, { ...base, id: 6 }];
+  const calls: unknown[][] = [];
+  const logged: string[] = [];
+  const hub = {
+    async nextCard() {
+      if (cards.length) return { card: cards.shift()! };
+      stop.abort();
+      return { card: null };
+    },
+    async delivered(...args: unknown[]) {
+      calls.push(["delivered", ...args]);
+      if (args[0] === 5) throw new Error("hub briefly unavailable");
+      return {};
+    },
+    async failed(...args: unknown[]) {
+      calls.push(["failed", args[0], args[1]]);
+      return {};
+    },
+  };
+  await feishu({
+    hub: hub as any,
+    options: { user: "ou_me", lark },
+    log: (line) => logged.push(line),
+    signal: stop.signal,
+  });
+  assert.deepEqual(calls, [
+    ["delivered", 5, 1, "om_5"],
+    ["delivered", 6, 1, "om_5"],
+  ]);
+  assert.match(logged.join("\n"), /card 5 sent, but the delivery receipt wasn't reported.*hub briefly unavailable/);
 });
 
 test("GitHub: signed or not taken, and what it says becomes a plain event", () => {
