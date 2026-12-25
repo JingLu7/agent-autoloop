@@ -7,7 +7,7 @@
 // an overdue timer is listed as still upcoming before the tick clears it; hop-blocked events lose a field on the way into
 // state.blocked or are also listed as unrouted work, or the list keeps more than the newest 20; closed cards in recentCards
 // lose their tags, lane or about note; an agent's configured fallback is left out of the state, or one without a fallback gets
-// a made-up field.
+// a made-up field; the runs page keeps more or fewer than 60 runs, or its nextBefore cursor repeats or skips the boundary run.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
@@ -249,5 +249,33 @@ test("state.blocked keeps only the newest 20 hop-blocked events", () => {
   assert.deepEqual(
     state.blocked.map((event: any) => event.subject),
     Array.from({ length: 20 }, (_, i) => `#deep-${20 - i}`),
+  );
+});
+
+test("state pages runs 60 at a time and nextBefore excludes the last run on the page", () => {
+  for (const table of ["run_events", "runs", "events"] as const) hub.fixtureClear(table);
+  const created: number[] = [];
+  for (let n = 0; n < 61; n++) {
+    hub.ingest("app", { id: `page-${n}`, type: "feedback.new", subject: `#page-${n}` }, at(400 + n));
+    const job = hub.claimNext("w1", `claim-page-${n}`, at(400 + n))!;
+    hub.finish(job.run, job.token, { outcome: "done", summary: `done ${n}` }, at(400 + n));
+    created.push(job.run);
+  }
+
+  const first = hub.stateOf(at(500));
+  assert.equal(first.runs.length, 60);
+  assert.equal(first.hasMore, true);
+  assert.equal(first.nextBefore, first.runs[59].id);
+  assert.deepEqual(
+    first.runs.map((run: any) => run.id),
+    created.slice(1).reverse(),
+  );
+
+  const second = hub.stateOf(at(500), first.nextBefore);
+  assert.equal(second.hasMore, false);
+  assert.equal(second.nextBefore, null);
+  assert.deepEqual(
+    second.runs.map((run: any) => run.id),
+    [created[0]],
   );
 });
