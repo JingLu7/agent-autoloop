@@ -103,8 +103,8 @@ function validArguments(tool: Tool, args: any) {
   if (!tool.inputSchema.required.every((key) => Object.hasOwn(args, key))) return false;
   const properties = tool.inputSchema.properties as Record<string, any>;
   const fits = ([key, value]: [string, unknown]) => {
+    if (!Object.hasOwn(properties, key)) return false;
     const schema = properties[key];
-    if (!schema) return false;
     if (schema.type === "integer") return Number.isSafeInteger(value) && (value as number) >= schema.minimum;
     return typeof value === "string" && value.trim().length > 0;
   };

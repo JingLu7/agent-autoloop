@@ -7,7 +7,8 @@
 // given. A machine holding only the owner's key is offered the source's emit and tell, and asking for one is taken as
 // the owner's key or ends the server instead of being refused. An answer carrying both a choice and a text of its own,
 // or neither of them, is passed on for the hub to make sense of. A typo in an answer field reaches the hub and the
-// client sees success even though its typed answer was lost.
+// client sees success even though its typed answer was lost; so does a field named like something every object
+// inherits, such as toString or __proto__.
 // Machine-readable hub results are missing from structuredContent or disagree with the JSON kept for text-only clients;
 // an array result is advertised as a 2025-11-25 structured object and strict clients reject it.
 // Cancelling a tool call leaves its HTTP request running or sends a late response; unknown, malformed or completed
@@ -161,6 +162,22 @@ test("answer refuses an undeclared field before the call reaches the hub", async
       params: { name: "answer", arguments: { card: 3, choice: 1, txt: "我写的回答" } },
     });
     assert.equal((await mcp.answered(2)).error?.code, -32602);
+    mcp.send({
+      id: 20,
+      method: "tools/call",
+      params: { name: "answer", arguments: { card: 3, choice: 1, toString: "x" } },
+    });
+    assert.equal((await mcp.answered(20)).error?.code, -32602);
+    mcp.send({
+      id: 21,
+      method: "tools/call",
+      params: { name: "status", arguments: { constructor: "x" } },
+    });
+    assert.equal((await mcp.answered(21)).error?.code, -32602);
+    mcp.child.stdin.write(
+      '{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"status","arguments":{"__proto__":"x"}}}\n',
+    );
+    assert.equal((await mcp.answered(22)).error?.code, -32602);
     assert.deepEqual(calls, []);
     mcp.send({ id: 3, method: "ping" });
     assert.deepEqual((await mcp.answered(3)).result, {});
