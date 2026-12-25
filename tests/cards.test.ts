@@ -30,6 +30,7 @@
 // The answers material carries the chosen text, or a 0-based choice gets read as the first option (issue #197: an Agent
 // reported 绿色 as 蓝色). It doesn't carry the events the question was asked about, or after a second question only the
 // first answer, so a source can't tie what the answer led to back to the id it sent (issue #320).
+// state.recentCards keeps more than the newest 20 closed cards, or lets an open card into that finished list.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { at, setup } from "./helpers.ts";
@@ -885,4 +886,19 @@ test("a card's link goes only to a channel that allows it, and opens only that c
   assert.equal(nextCard("chat", at(1))!.link, null, "a channel with buttons has no use for a link that answers");
   assert.equal(cardByToken(new URL(link).pathname.slice("/c/".length))!.id, id);
   assert.equal(cardByToken("made-up"), undefined);
+});
+
+test("state.recentCards keeps the newest 20 finished cards and leaves open cards out", () => {
+  clean();
+  const told: number[] = [];
+  for (let n = 0; n < 21; n++) told.push(tell(`source:app:recent-${n}`, "应用", `通知 ${n}`, at(n)).card);
+  const open = asked(99, at(30)).id;
+  const state = stateOf(at(40));
+  assert.equal(state.recentCards.length, 20);
+  assert.deepEqual(
+    state.recentCards.map((card: any) => card.id),
+    told.slice(1).reverse(),
+  );
+  assert.ok(state.cards.some((card: any) => card.id === open));
+  assert.ok(!state.recentCards.some((card: any) => card.id === open));
 });
