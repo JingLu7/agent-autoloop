@@ -129,11 +129,17 @@ export function fit(text: string, limit: number) {
   return characters.length <= limit ? text : characters.slice(0, limit).join("");
 }
 
-/** Encode a web address within its wire limit without cutting through one character's percent escapes. */
+/** One character of a web address: its percent escapes when it's already encoded, as many as its first byte calls for,
+ * or the character itself. */
+const LINK_CHARACTER =
+  /%[c-d][0-9a-f]%[89ab][0-9a-f]|%e[0-9a-f](?:%[89ab][0-9a-f]){2}|%f[0-7](?:%[89ab][0-9a-f]){3}|%[0-9a-f]{2}|[^]/giu;
+
+/** Encode a web address within its wire limit, keeping the escapes it already has, without cutting through one
+ * character's percent escapes. */
 export function fitLink(link: string, limit = 500) {
   let fitted = "";
-  for (const character of link) {
-    const encoded = encodeURI(character);
+  for (const [character] of link.matchAll(LINK_CHARACTER)) {
+    const encoded = character.length > 2 ? character : encodeURI(character);
     if (fitted.length + encoded.length > limit) break;
     fitted += encoded;
   }

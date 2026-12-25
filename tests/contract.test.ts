@@ -13,10 +13,12 @@
 // The prompt leaves out the receipt limits Agents trip on (a cancelled follow-up given a time, an event summary over 200
 // characters, a link that isn't a web address), so the whole receipt is sent back to be rewritten or dropped. A rule's
 // tags sit in the context file without the prompt saying what they are, or the prompt of a rule without them changes.
+// A source's link that is already percent-encoded is encoded again and opens the wrong page, or the limit cuts it through
+// the middle of a character.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { MAX_BODY, parseResult } from "../protocol/validate.ts";
-import { promptFor, readMessage, repairPrompt, resultFrom } from "../worker/contract.ts";
+import { fitLink, promptFor, readMessage, repairPrompt, resultFrom } from "../worker/contract.ts";
 
 const job = (over: object = {}) => ({
   run: 7,
@@ -65,6 +67,34 @@ test("the prompt names the rule's tags in the context file only when the rule ha
   const tagged = { ...base, context: { ...base.context, tags: ["shop"] } };
   assert.match(promptFor(tagged as any, "/tmp/ctx.json"), /tags 是这条规则的标签/);
   assert.doesNotMatch(promptFor(base as any, "/tmp/ctx.json"), /tags/);
+});
+
+test("fitLink preserves existing percent escapes while encoding raw characters", () => {
+  assert.equal(
+    fitLink("https://example.test/a%20b/%E4%B8%AD?q=hello world"),
+    "https://example.test/a%20b/%E4%B8%AD?q=hello%20world",
+  );
+});
+
+test("fitLink never cuts through an escaped character, and takes broken escapes without failing", () => {
+  const start = "https://example.test/";
+  for (const [character, escaped] of [
+    ["é", "%C3%A9"],
+    ["中", "%E4%B8%AD"],
+    ["😀", "%F0%9F%98%80"],
+  ]) {
+    for (const given of [character, escaped, escaped.toLowerCase()]) {
+      for (let room = 0; room < escaped.length; room++) {
+        assert.equal(fitLink(`${start}${given}`, start.length + room), start);
+      }
+      assert.equal(decodeURI(fitLink(`${start}${given}`, start.length + escaped.length)), `${start}${character}`);
+    }
+  }
+  assert.equal(fitLink(`${start}100%`), `${start}100%25`);
+  assert.equal(fitLink(`${start}%E`), `${start}%25E`);
+  assert.equal(fitLink(`${start}%ZZ`), `${start}%25ZZ`);
+  assert.equal(fitLink(`${start}%E4%B8/%FF%FF`), `${start}%E4%B8/%FF%FF`);
+  assert.equal(fitLink(`${start}${"%E4".repeat(5000)}`).length <= 500, true);
 });
 
 test("the prompt says what to do and how to end, but not what anyone wrote", () => {
