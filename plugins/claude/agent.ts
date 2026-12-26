@@ -5,7 +5,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { findProgram, tail, type Adapter } from "../../worker/agents.ts";
-import { readMessage, receiptBlock } from "../../worker/contract.ts";
+import { receiptBlock } from "../../worker/contract.ts";
 
 const PERMISSIONS = { read: "plan", edit: "acceptEdits", full: "bypassPermissions" };
 
@@ -59,7 +59,7 @@ export default {
     // finds it, but the desktop app, opening the session link from the run's folder, showed only its first message.
     "--disallowedTools=EnterWorktree,ExitWorktree",
   ],
-  read(stdout, code, stderr) {
+  read(stdout, code, stderr, doneRequiresReceipt = false) {
     const messages = stdout.split("\n").flatMap((line) => {
       try {
         // With "json" and verbose on in its settings, every message comes as one array on a single line.
@@ -104,13 +104,12 @@ export default {
     // one that carried its receipt. What it asked of the hub is still what it wants, so the words stay the last turn's and
     // the receipt is carried along: dropped, the card it asked for never exists and the work looks untouched.
     // Keep the latest attempt even when malformed: it still needs repair after another callback with no receipt.
-    const own = readMessage(said);
     const carried =
-      own.receipt === undefined && own.problem === undefined
+      receiptBlock(said, doneRequiresReceipt) === undefined
         ? messages
             .slice(0, messages.lastIndexOf(result))
             .filter((message) => message?.type === "result")
-            .map((message) => receiptBlock(String(message.result ?? "")))
+            .map((message) => receiptBlock(String(message.result ?? ""), doneRequiresReceipt))
             .findLast((block) => block !== undefined)
         : undefined;
     const text = carried === undefined ? said : `${said}\n\n${carried}`;

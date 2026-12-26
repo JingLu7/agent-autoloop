@@ -309,6 +309,23 @@ test("Claude Code: a receipt it wrote isn't lost when a background task calls it
   assert.deepEqual(readMessage(claude.read(ordinary, 0, "").text!).receipt, readMessage(earlier.result).receipt);
 });
 
+test("Claude Code: a mislabelled completion cannot bring back an earlier ask when a receipt is required", () => {
+  const ask = { title: "要不要修", text: "这个缺陷要不要修", options: ["修", "不修"], recommend: 0, key: "k" };
+  const earlier = said("待决定\n```agent-autoloop\n" + JSON.stringify({ ask: [ask] }) + "\n```");
+  const mislabelled = said('已完成\n```json\n{"done":true}\n```');
+  for (const output of [
+    stream(init, earlier, init, mislabelled),
+    stream(init, earlier, init, mislabelled, init, said("已核对")),
+  ]) {
+    const message = readMessage(claude.read(output, 0, "", true).text!, true);
+    assert.match(message.problem ?? "", /agent-autoloop/);
+    assert.equal(message.receipt, undefined);
+    assert.deepEqual(readMessage(claude.read(output, 0, "").text!).receipt, { ask: [ask] });
+  }
+  const ordinary = stream(init, earlier, init, said('已核对\n```json\n{"count":1}\n```'));
+  assert.deepEqual(readMessage(claude.read(ordinary, 0, "", true).text!, true).receipt, { ask: [ask] });
+});
+
 test("Codex: access, new and going on", { skip: !stubbed(codex, {}) }, () => {
   const argv = stubbed(codex, {})!;
   assert.deepEqual(argv.slice(1, 4), ["exec", "--json", "--skip-git-repo-check"]);

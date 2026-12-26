@@ -26,7 +26,7 @@ import { commandLine, processCommand } from "../host/command.ts";
 import type { Job } from "../protocol/job.ts";
 import { addUsage, dateTime, type Notice, type Result } from "../protocol/validate.ts";
 import { adapterFor, type Adapter, type Reading, type Turn, type Usage } from "./agents.ts";
-import { fit, missingReceiptPrompt, promptFor, readMessage, repairPrompt, resultFrom } from "./contract.ts";
+import { fit, promptFor, readMessage, repairPrompt, resultFrom } from "./contract.ts";
 import { loadUsage, saveUsage, usageDelta } from "./usage.ts";
 
 const RUNS = path.join(HOME, "worker", "runs");
@@ -443,7 +443,12 @@ export function createWorker({
   function read(entry: Entry, adapter: Adapter, code: number | null): Reading {
     const { out, err } = files(entry);
     try {
-      const reading = adapter.read(snapshot(out), code, code === null ? "" : snapshot(err));
+      const reading = adapter.read(
+        snapshot(out),
+        code,
+        code === null ? "" : snapshot(err),
+        entry.job.rule.doneRequiresReceipt,
+      );
       if (!reading) throw new Error("它什么也没给");
       return reading;
     } catch (error) {
@@ -454,38 +459,42 @@ export function createWorker({
     }
   }
 
+  const originalTurn = (entry: Entry) => ({ ...entry, turn: entry.turn - entry.repairs });
+
   function discardReceipt(entry: Entry, adapter: Adapter, problem: string, limitedUntil?: string) {
-    const original = { ...entry, turn: entry.turn - entry.repairs };
+    const original = originalTurn(entry);
     const reading = read(original, adapter, 0);
     const { result } = resultFrom(readMessage(reading.text ?? ""), {
       session: reading.session ?? (adapter.link ? entry.session : undefined),
       usage: entry.usage,
     });
+    // An opted-in rule cannot fall back to the original, unconfirmed done on any repair failure, even after restart.
+    if (entry.job.rule.doneRequiresReceipt && result.outcome === "done") {
+      const error = fit(`完成回执无效（${problem}）`, 500);
+      return endWith(entry, {
+        outcome: "failed",
+        error,
+        ...(result.session && { session: result.session }),
+        ...(entry.usage && { usage: entry.usage }),
+        ...(dateTime(limitedUntil) && { limitedUntil }),
+        notice: [
+          {
+            key: `required-receipt-${entry.run}`,
+            title: fit(`「${entry.job.rule.name}」缺少有效的完成回执`, 200),
+            text: fit(
+              `${error}。这一轮按没跑成交回。请核对已有结果，避免重试时重复操作。原文在 ${files(original).out}，留 ${KEEP_DAYS} 天。`,
+              4000,
+            ),
+          },
+        ],
+      });
+    }
     if (result.outcome === "failed" && dateTime(limitedUntil)) result.limitedUntil = limitedUntil;
     const notice: Notice = {
       title: `「${entry.job.rule.name}」的回执读不懂`,
       text: `这一轮按第一行算结束了，但它要中台做的事没有生效（${problem}）。原文在 ${files(original).out}，留 ${KEEP_DAYS} 天。`,
     };
     endWith(entry, { ...result, notice: [...(result.notice ?? []), notice] });
-  }
-
-  /** A rule that requires a receipt got a done with none, and the asks didn't bring one: that is a failure, not work done.
-   * The first line still stands as the summary of what went wrong, so the retry can see what the round was doing. */
-  function failMissingReceipt(entry: Entry, adapter: Adapter, summary: string | undefined) {
-    const known = entry.session && { session: entry.session };
-    const usage = entry.usage && { usage: entry.usage };
-    const notice: Notice = {
-      title: `「${entry.job.rule.name}」这一轮没附回执`,
-      text: `这条规则要求每一轮都附回执，这一轮没有，按没跑成交回（会重派）。它最后说：${summary ?? "（没说话）"}。`,
-    };
-    endWith(entry, {
-      outcome: "failed",
-      error: fit("要求附回执的一轮没有附回执", 500),
-      ...(summary && { summary: fit(summary, 500) }),
-      ...known,
-      ...usage,
-      notice: [notice],
-    });
   }
 
   /**
@@ -538,38 +547,29 @@ export function createWorker({
       const limited = dateTime(seen.limitedUntil) && { limitedUntil: seen.limitedUntil };
       return endWith(entry, { outcome: "failed", error: fit(error, 500), ...limited, ...known, ...usage });
     }
-    const message = readMessage(seen.text);
+    const { doneRequiresReceipt } = entry.job.rule;
+    const message = readMessage(seen.text, doneRequiresReceipt);
     const { result, problem } = resultFrom(message, { session, usage: entry.usage });
-    // A rule that requires a receipt: a done with none is sent back to have one written, not handed in as done.
-    const needsReceipt =
-      !!entry.job.rule.doneRequiresReceipt && result.outcome === "done" && message.receipt === undefined;
-    if (!problem) {
-      if (entry.repairs && result.outcome === "failed") return discardReceipt(entry, adapter, result.error!);
-      // Before the repair-with-no-receipt give-up below: a rule that requires one gets its asks first, and a miss is a failure.
-      if (needsReceipt) {
-        if (entry.repairs < REPAIRS && seen.session) {
-          log(`run ${entry.run}: this rule needs a receipt and there is none; asking again`);
-          entry.repairs += 1;
-          entry.resume = seen.session;
-          try {
-            launch(entry, adapter, missingReceiptPrompt());
-            return;
-          } catch (error) {
-            return failMissingReceipt(entry, adapter, result.summary);
-          }
-        }
-        return failMissingReceipt(entry, adapter, result.summary);
+    if (entry.repairs && result.outcome === "failed" && (!problem || doneRequiresReceipt)) {
+      return discardReceipt(entry, adapter, result.error!);
+    }
+    if (entry.repairs && doneRequiresReceipt) {
+      const original = read(originalTurn(entry), adapter, 0);
+      if (readMessage(original.text ?? "").outcome !== result.outcome) {
+        return discardReceipt(entry, adapter, "补写时改变了原来的结论");
       }
+    }
+    if (!problem) {
       if (entry.repairs && !message.receipt) return discardReceipt(entry, adapter, "重写时没有附上回执");
       return endWith(entry, result);
     }
-    // Its work is done and only the receipt is wrong: it writes the receipt again, and does nothing again.
+    // Repair the message in the same session without repeating the work.
     if (entry.repairs < REPAIRS && seen.session) {
       log(`run ${entry.run}: receipt not readable (${problem}); asking again`);
       entry.repairs += 1;
       entry.resume = seen.session;
       try {
-        launch(entry, adapter, repairPrompt(problem));
+        launch(entry, adapter, repairPrompt(problem, doneRequiresReceipt));
         return;
       } catch (error) {
         return discardReceipt(entry, adapter, String(error));

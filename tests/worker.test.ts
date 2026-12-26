@@ -41,6 +41,7 @@ mkdirSync(folder);
 process.env.AGENT_AUTOLOOP_SECRET_X = "must-not-leak";
 process.env.AGENT_AUTOLOOP_PUBLIC_URL = "https://hub.test";
 const { createWorker } = await import("../worker/worker.ts");
+const { parseResult } = await import("../protocol/validate.ts");
 const { HubError } = await import("../protocol/client.ts");
 const { saveUsage } = await import("../worker/usage.ts");
 
@@ -712,6 +713,94 @@ test("a rule that requires a receipt sends a done-without-one back to be rewritt
   assert.match(hub.results[0].notice[0].title, /回执/);
 });
 
+test("a required receipt can be repaired without doing the work again or notifying anyone", async () => {
+  const hub = fakeHub();
+  const original = said("missing-once", "session=original\n已交付\n");
+  const repaired = said("confirmed", `session=original\n已交付\n${FENCE}agent-autoloop\n{"done":true}\n${FENCE}\n`);
+  const asked = join(folder, "required-prompt");
+  const script = `if [ -n "$1" ]; then echo "$2" > "${asked}"; cat "${repaired}"; else cat "${original}"; fi`;
+  hub.jobs.push(job({ use: "scripted", command: [script], doneRequiresReceipt: true }));
+  await until(worker(hub), () => hub.results.length === 1);
+  const prompt = readFileSync(asked, "utf8");
+  assert.match(prompt, /不要重做/);
+  assert.ok(prompt.includes('{"done":true}'));
+  const { run, token, ...result } = hub.results[0];
+  assert.deepEqual(parseResult(result), {
+    outcome: "done",
+    summary: "已交付",
+    session: "original",
+    usage: { input: 2, output: 2 },
+  });
+});
+
+test("a missing required receipt without a session fails without inventing one", async () => {
+  const hub = fakeHub();
+  const given = job({ doneRequiresReceipt: true });
+  given.rule.name = "长".repeat(220);
+  hub.jobs.push(given);
+  await until(worker(hub), () => hub.results.length === 1);
+  const { run, token, ...result } = hub.results[0];
+  assert.equal(result.outcome, "failed");
+  assert.equal(result.session, undefined);
+  assert.equal(parseResult(result).notice?.length, 1);
+});
+
+for (const repair of [
+  "exit",
+  "empty",
+  "failed",
+  "timeout",
+  "invalid",
+  "empty-object",
+  "failed-invalid",
+  "nothing-empty",
+] as const) {
+  test(`a required receipt still missing after ${repair} cannot restore a premature done`, async () => {
+    const hub = fakeHub();
+    const first = said("premature", "session=original\n我准备动手了\n");
+    const block =
+      repair === "nothing-empty" || repair === "empty-object"
+        ? "{}"
+        : '{"notice":[{"title":"不应发送","text":"无效回执"}],"ask":[1]}';
+    const line =
+      repair === "failed-invalid" ? "没跑成：还没做完" : repair === "nothing-empty" ? "没事可做：不用了" : "准备工作";
+    const bad = said("bad-repair", `session=original\n${line}\n${FENCE}agent-autoloop\n${block}\n${FENCE}\n`);
+    const commands = {
+      exit: "echo 出错 >&2; exit 1",
+      empty: "true",
+      failed: "echo 没跑成：还没做完",
+      timeout: "sleep 30",
+      invalid: `cat "${bad}"`,
+      "empty-object": `cat "${bad}"`,
+      "failed-invalid": `cat "${bad}"`,
+      "nothing-empty": `cat "${bad}"`,
+    };
+    const script = `if [ -n "$1" ]; then ${commands[repair]}; else cat "${first}"; fi`;
+    hub.jobs.push(job({ use: "scripted", command: [script], timeout: 1, doneRequiresReceipt: true }));
+    let clock = Date.now();
+    const w = worker(hub, { now: () => clock });
+    if (repair === "timeout") {
+      await until(w, async () => (await w.entries()).some((e) => e.repairs > 0));
+      clock += 61_000;
+    }
+    await until(
+      w,
+      () => hub.results.length === 1,
+      () => (clock += 1000),
+    );
+    const { run, token, ...result } = hub.results[0];
+    assert.equal(parseResult(result).outcome, "failed");
+    assert.equal(result.session, "original");
+    assert.equal(result.notice.length, 1);
+    assert.match(result.notice[0].title, /回执/);
+    assert.equal(result.ask, undefined);
+    if (repair.startsWith("failed")) {
+      assert.match(result.error, /还没做完/);
+      assert.equal(result.usage.input, 2);
+    }
+  });
+}
+
 test("a rule that doesn't require a receipt still ends a plain done line as done", async () => {
   const hub = fakeHub();
   const plain = said("no-receipt-needed", `session=s-4\n修好了首页的数字\n`);
@@ -748,21 +837,22 @@ test("a session that can't be gone on in starts a new one, once", async () => {
 
 test("a quota-limited receipt repair reports the reset only with a failed business result", async () => {
   const resets = "2026-11-06T05:50:00.000Z";
-  for (const [original, limitedUntil, outcome, expected] of [
+  for (const [original, limitedUntil, outcome, expected, required] of [
+    ["我准备动手了", resets, "failed", resets, true],
     ["已完成", resets, "done", undefined],
     ["没事可做：已处理", resets, "nothing", undefined],
     ["没跑成：连接断了", "1:50pm", "failed", undefined],
     ["没跑成：连接断了", resets, "failed", resets],
   ] as const) {
     const hub = fakeHub();
-    const given = job({ use: "naive" });
+    const given = job({ use: "naive", doneRequiresReceipt: required });
     const { run, attempt, token } = given;
     const dir = join(home, "worker", "runs", `${run}-${attempt}`);
     mkdirSync(dir, { recursive: true });
     const session = "original";
     const entry = { run, attempt, token, job: given, turn: 2, repairs: 1, session, resume: session };
     writeFileSync(join(dir, "entry.json"), JSON.stringify(entry));
-    const text = `${original}\n${FENCE}agent-autoloop\n{ bad\n${FENCE}\n`;
+    const text = required ? original : `${original}\n${FENCE}agent-autoloop\n{ bad\n${FENCE}\n`;
     writeFileSync(join(dir, "stdout-1.log"), JSON.stringify({ session, text }));
     writeFileSync(join(dir, "stdout-2.log"), JSON.stringify({ error: "hit your limit", limitedUntil }));
     writeFileSync(join(dir, "exit-2"), "0");
@@ -771,7 +861,7 @@ test("a quota-limited receipt repair reports the reset only with a failed busine
     await w.tidy();
     const result = resultOf(hub, given);
     assert.equal(result.outcome, outcome);
-    if (outcome === "failed") assert.equal(result.error, "连接断了");
+    if (outcome === "failed" && !required) assert.equal(result.error, "连接断了");
     assert.match(result.notice[0].text, /hit your limit/);
     assert.equal(result.limitedUntil, expected);
   }

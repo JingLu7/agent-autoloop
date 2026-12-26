@@ -341,8 +341,38 @@ test("asking for a rewrite says not to redo anything", () => {
 test("a rule that requires a receipt says so in the prompt, and one that doesn't is left alone", () => {
   const withIt = { ...job(), rule: { ...job().rule, doneRequiresReceipt: true } };
   const text = promptFor(withIt as any, "/tmp/ctx.json");
-  assert.match(text, /这条规则要求每一轮都附回执/, "the rule's requirement is said in force");
-  assert.match(text, /没有回执会被当成没跑成/, "and what a missing receipt costs");
+  assert.match(text, /完成时必须附回执/);
+  assert.match(text, /没跑成/);
+  assert.ok(text.includes('{"done":true}'));
+  assert.doesNotMatch(text, /什么都不需要就不附|执行日志\.md|"decided"/);
   const plain = promptFor(job() as any, "/tmp/ctx.json");
-  assert.ok(!plain.includes("这条规则要求每一轮都附回执"), "a rule that doesn't require one isn't told to");
+  assert.match(plain, /什么都不需要就不附/);
+  assert.doesNotMatch(plain, /完成时必须附回执|"done"|执行日志\.md|"decided"/);
+  assert.equal(promptFor(job({ rule: { ...job().rule, doneRequiresReceipt: false } }) as any, "/tmp/ctx.json"), plain);
+});
+
+test("only a rule requiring a receipt accepts explicit completion without actions", () => {
+  const said = (receipt: unknown, line = "已核对") =>
+    line + "\n```agent-autoloop\n" + JSON.stringify(receipt) + "\n```";
+  const confirmed = said({ done: true });
+  assert.ok(readMessage(confirmed).problem, "the default contract is unchanged");
+  assert.deepEqual(resultFrom(readMessage(confirmed, true), {}), { result: { outcome: "done", summary: "已核对" } });
+  for (const invalid of [
+    {},
+    { ask: [], events: [] },
+    { done: false },
+    { done: "true" },
+    { done: true, ask: [1] },
+    { decided: [] },
+  ]) {
+    assert.ok(resultFrom(readMessage(said(invalid), true), {}).problem, JSON.stringify(invalid));
+  }
+  assert.ok(readMessage(said({ done: true }, ""), true).problem, "the conclusion is required too");
+  assert.ok(readMessage(confirmed + "\n" + said({}), true).problem, "the last block wins");
+  const receipt = { later: [{ key: "verify", cancel: true }] };
+  assert.deepEqual(resultFrom(readMessage(said(receipt), true), {}), {
+    result: { outcome: "done", summary: "已核对", ...receipt },
+  });
+  assert.deepEqual(readMessage("没事可做：已核对", true), { outcome: "nothing", summary: "已核对" });
+  assert.deepEqual(readMessage("没跑成：断网", true), { outcome: "failed", error: "断网" });
 });

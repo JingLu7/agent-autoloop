@@ -26,12 +26,26 @@ function lastReceipt(said: string) {
 }
 
 /** Keep even a broken receipt for repair: skipping it can bring back a request an earlier turn made. */
-export function receiptBlock(said: string): string | undefined {
+export function receiptBlock(said: string, doneRequiresReceipt = false): string | undefined {
   const { complete, unfinished } = lastReceipt(said);
   if (unfinished) return unfinished;
   if (complete) return complete[0];
-  const json = [...said.matchAll(JSON_BLOCK)].at(-1)?.[0];
-  return json && readMessage(json).problem ? json : undefined;
+  return mislabeledReceipt(said, doneRequiresReceipt);
+}
+
+function mislabeledReceipt(said: string, doneRequiresReceipt: boolean) {
+  const candidate = [...said.matchAll(JSON_BLOCK)].at(-1);
+  if (!candidate) return;
+  try {
+    const value = JSON.parse(candidate[1]);
+    if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    const keys = Object.keys(value);
+    if (keys.length && keys.every((key) => RECEIPT_FIELDS.includes(key) || (doneRequiresReceipt && key === "done"))) {
+      return candidate[0];
+    }
+  } catch {
+    // Unrelated JSON remains ordinary output.
+  }
 }
 
 function describeEvent({ sourceName, type, subject, link }: Job["context"]["events"][number]) {
@@ -46,6 +60,11 @@ function titleOf({ rule, context }: Job) {
   const id = subject.split(/[/#:]/).at(-1)!;
   return [rule.title.replaceAll("{subject}", subject).replaceAll("{id}", id)];
 }
+
+const REQUIRED_RECEIPT =
+  "这条规则报告完成时必须附回执。写明实际结果，在末尾的 agent-autoloop 代码块里列出要中台做的事。" +
+  '确实做完且没有后续动作时，单独写 {"done":true}。空对象或全空列表无效。' +
+  "未完成且可安全重试时写“没跑成：原因”。需要本人处理或等待复查时按前面的约定提问或约复查。没事可做或没跑成时可以不附回执。";
 
 export function promptFor(job: Job, contextFile: string) {
   const { rule, context, askFirst, session } = job;
@@ -84,12 +103,6 @@ export function promptFor(job: Job, contextFile: string) {
       "用 ask 说明需要本人做什么、恢复后怎么继续；about 写清只接着做剩余步骤，不重做已完成的业务。不把未验收说成已通过。",
     "- 同一阻塞已有 open 卡片时不重复提问；不用 later 定时重试，waiting 里同一阻塞已有的复查用 later 的 cancel 取消。",
     "- 等自己的改动检查、合并或发布不算没跑成；等不到结果就用 later 约好下次核实。",
-    ...(rule.doneRequiresReceipt
-      ? [
-          "- 这条规则要求每一轮都附回执：最后一条消息末尾必须有 agent-autoloop 代码块。" +
-            "没有回执会被当成没跑成，这一轮会被重派；真的没什么要中台做的，就附一个空对象 {}。",
-        ]
-      : []),
     "",
     "最后一条消息的第一行写结论（一般只进记录；规则要求每轮都通知时会发给人）：",
     "- 可以自动重试的临时失败：写“没跑成：”加一句大白话原因，过几分钟会重派。要人决定或恢复的事不写“没跑成”。",
@@ -97,8 +110,10 @@ export function promptFor(job: Job, contextFile: string) {
     "- 其余：一句话说清是哪件事（有来源就带上项目/来源名）、做成了什么。上线或改了什么要能让人从这一行看出来；" +
       "提交号、内部编号放括号里，不写“已通过”这种看不出内容的话。",
     "",
-    "需要中台做事时，在最后一条消息的末尾附一个回执：" +
-      "一个标记为 agent-autoloop 的代码块，里面是 JSON，用不到的字段不写；什么都不需要就不附。",
+    rule.doneRequiresReceipt
+      ? REQUIRED_RECEIPT + "补写后仍缺有效回执会按失败重试。重试时先核对已有结果，避免重复操作。"
+      : "需要中台做事时，在最后一条消息的末尾附一个回执：" +
+        "一个标记为 agent-autoloop 的代码块，里面是 JSON，用不到的字段不写；什么都不需要就不附。",
     "```agent-autoloop",
     `{"ask":[{"title":"一句话说要决定什么","text":"三行以内","options":["选项一","选项二"],"recommend":0,\
 "about":"留给接着干的自己：背景，每个选项具体怎么做","key":"这件事的固定名字"}],
@@ -116,15 +131,10 @@ export function promptFor(job: Job, contextFile: string) {
   ].join("\n");
 }
 
-export const repairPrompt = (problem: string) =>
+export const repairPrompt = (problem: string, doneRequiresReceipt = false) =>
   `你上一条消息的回执读不懂（${problem}）。你做过的事不要重做，也不要调用任何工具，` +
-  "只把最后一条消息按格式重写一遍：第一行是结论，末尾一个标记为 agent-autoloop 的代码块，里面是合法的 JSON。";
-
-/** A rule that requires a receipt got a done with none: it writes one, and does nothing again. */
-export const missingReceiptPrompt = () =>
-  "这条规则要求每一轮都附回执，你上一条消息没有附。你做过的事不要重做，也不要调用任何工具，" +
-  "只把最后一条消息按格式重写一遍：第一行是结论，末尾一个标记为 agent-autoloop 的代码块，" +
-  "里面是 JSON（真的没什么要中台做的就写空对象 {}）。没有回执这一轮会被当成没跑成重派。";
+  "只把最后一条消息按格式重写一遍：第一行是结论，末尾一个标记为 agent-autoloop 的代码块，里面是合法的 JSON。" +
+  (doneRequiresReceipt ? "保留原结论和待办，不要把未完成的事改成完成或没事可做。" + REQUIRED_RECEIPT : "");
 
 type Message = {
   outcome: "done" | "nothing" | "failed";
@@ -173,7 +183,7 @@ export function itemSubject(repo: string, number?: number | string) {
 }
 
 /** How the run ended is on the first line; what it wants of the hub in its last receipt. */
-export function readMessage(said: string): Message {
+export function readMessage(said: string, doneRequiresReceipt = false): Message {
   const lines = said.replace(BLOCK, "").split("\n");
   const firstLine = lines.map((line) => line.trim()).find(Boolean) ?? "";
   const first = firstLine
@@ -187,30 +197,18 @@ export function readMessage(said: string): Message {
   let message: Message = { outcome: "done", summary: first };
   if (failed) message = { outcome: "failed", error: rest(failed) || "没说原因" };
   else if (nothing) message = { outcome: "nothing", summary: rest(nothing) };
+  const required = doneRequiresReceipt && message.outcome === "done";
+  if (required && !first) return { ...message, problem: "缺少第一行的完成结论" };
   const { complete, unfinished } = lastReceipt(said);
   if (unfinished) {
     return { ...message, problem: "回执的代码块没有结尾：结尾的 ``` 要单独占一行" };
   }
   const block = complete?.[1];
   if (block === undefined) {
-    const candidate = [...said.matchAll(JSON_BLOCK)].at(-1)?.[1];
-    if (candidate !== undefined) {
-      try {
-        const value = JSON.parse(candidate);
-        const keys = value && typeof value === "object" && !Array.isArray(value) ? Object.keys(value) : [];
-        if (
-          value &&
-          typeof value === "object" &&
-          !Array.isArray(value) &&
-          keys.length > 0 &&
-          keys.every((key) => RECEIPT_FIELDS.includes(key))
-        )
-          return { ...message, problem: "疑似回执的 JSON 代码块必须标记为 agent-autoloop" };
-      } catch {
-        // Unrelated JSON remains ordinary output.
-      }
+    if (mislabeledReceipt(said, doneRequiresReceipt)) {
+      return { ...message, problem: "疑似回执的 JSON 代码块必须标记为 agent-autoloop" };
     }
-    return message;
+    return required ? { ...message, problem: "报告完成时没有附回执" } : message;
   }
   let receipt: unknown;
   try {
@@ -221,9 +219,19 @@ export function readMessage(said: string): Message {
   if (typeof receipt !== "object" || receipt === null || Array.isArray(receipt)) {
     return { ...message, problem: "回执要是一个 JSON 对象" };
   }
-  const unknown = Object.keys(receipt).find((name) => !RECEIPT_FIELDS.includes(name));
-  if (unknown) return { ...message, problem: `回执里有不认识的字段 ${unknown}，只能是 ${RECEIPT_FIELDS.join("、")}` };
-  return { ...message, receipt: receipt as Record<string, unknown> };
+  const fields = receipt as Record<string, unknown>;
+  const keys = Object.keys(fields);
+  // Explicit completion is local to this worker. Never forward it or let it hide another, invalid field.
+  if (required && keys.length === 1 && keys[0] === "done" && fields.done === true) {
+    return { ...message, receipt: {} };
+  }
+  const unknown = keys.find((name) => !RECEIPT_FIELDS.includes(name));
+  if (unknown !== undefined)
+    return { ...message, problem: `回执里有不认识的字段 ${unknown}，只能是 ${RECEIPT_FIELDS.join("、")}` };
+  if (required && !Object.values(receipt).some((items) => Array.isArray(items) && items.length > 0)) {
+    return { ...message, problem: "完成回执没有任何动作，也没有明确确认完成" };
+  }
+  return { ...message, receipt: fields };
 }
 
 /** The result to hand in, checked as the hub will. What stands without the receipt comes back with the problem. */
