@@ -67,6 +67,7 @@ test("work goes only to its agent's worker, once, with the rule and what to read
   ingest("ops", alert("probe.public"), at(0));
   const w2 = claim("w2", at(1))!;
   assert.equal(w2.rule.name, "告警");
+  assert.equal(w2.rule.doneRequiresReceipt, undefined);
   assert.equal(w2.agent.use, "codex");
   assert.equal(w2.agent.access, "full");
   assert.deepEqual(
@@ -89,6 +90,7 @@ test("queued work takes the current agent and folder together; a held claim keep
   const next = structuredClone(before);
   next.rules[0].to = "a2";
   next.rules[0].cwd = "/new-project";
+  next.rules[0].doneRequiresReceipt = true;
   ingest("app", note(1), at(0));
   try {
     hub.execute("rules", [next], at(1));
@@ -97,8 +99,10 @@ test("queued work takes the current agent and folder together; a held claim keep
     assert.ok(first);
     assert.equal(first.agent.id, "a2");
     assert.equal(first.rule.cwd, "/new-project");
+    assert.equal(first.rule.doneRequiresReceipt, true);
     const later = structuredClone(next);
     later.rules[0].cwd = "/another-project";
+    later.rules[0].doneRequiresReceipt = false;
     later.agents.a2.worker = "w3";
     later.agents.a2.access = "read";
     hub.execute("rules", [later], at(3));

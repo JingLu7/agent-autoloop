@@ -459,6 +459,9 @@
             "title": {
               "type": "string"
             },
+            "doneRequiresReceipt": {
+              "type": "boolean"
+            },
             "emits": {
               "type": "object",
               "properties": {

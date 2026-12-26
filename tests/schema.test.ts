@@ -84,6 +84,24 @@ test("wire schemas agree with event and receipt boundaries", () => {
   }
 });
 
+test("a job can omit the receipt requirement or set it to a boolean", () => {
+  const job = {
+    run: 1,
+    token: "t",
+    attempt: 1,
+    session: null,
+    askFirst: [],
+    agent: { id: "a", name: "甲", use: "claude", access: "edit" },
+    context: { events: [], answers: [], timers: [], waiting: [], open: [], decided: [] },
+  };
+  const rule = { name: "意见", cwd: "~/x" };
+  assert.deepEqual(checkSchema("job", { ...job, rule }), []);
+  for (const doneRequiresReceipt of [true, false, "true", 1, null]) {
+    const errors = checkSchema("job", { ...job, rule: { ...rule, doneRequiresReceipt } });
+    assert.deepEqual(errors, typeof doneRequiresReceipt === "boolean" ? [] : ["job.rule.doneRequiresReceipt"]);
+  }
+});
+
 test("schema checks reject inherited names and incomplete tasks or question cards", () => {
   assert.ok(checkSchema("event", { id: "x", type: "one", constructor: "unexpected" }).length);
   assert.ok(checkSchema("job", { run: 1, token: "t", rule: {}, agent: {}, context: {} }).length);

@@ -106,6 +106,17 @@ test("explain says which rules go on in the last round's session", () => {
   );
 });
 
+test("explain marks only the rules that require a receipt for completed work", () => {
+  const given = JSON.parse(fixture);
+  given.rules[0].doneRequiresReceipt = true;
+  given.rules[1].doneRequiresReceipt = false;
+  const lines = explainRules(JSON.stringify(given), at(0), "UTC");
+  assert.deepEqual(
+    lines.filter((line) => line.includes("完成时必须附回执")),
+    [lines.find((line) => line.startsWith("  意见："))],
+  );
+});
+
 test("a dry run says which rules would take the event, and doesn't need a hub", () => {
   assert.match(
     previewEvent(fixture, "app", { id: "1", type: "feedback.new", subject: "#1" }, at(0), "UTC").join("\n"),
