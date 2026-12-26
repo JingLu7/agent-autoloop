@@ -9,7 +9,7 @@ import { MAX_BODY, parseResult, type Result } from "../protocol/validate.ts";
 
 const FAILED = ["没跑成", "FAILED"];
 const NOTHING = ["没事可做", "NOTHING"];
-const RECEIPT_FIELDS = ["ask", "notice", "decided", "resolve", "later", "events"];
+const RECEIPT_FIELDS = ["ask", "notice", "resolve", "later", "events"];
 // A fence closes only on a line of its own. A JSON string can't hold a raw newline, so a ``` inside one, as in an issue
 // body carried in an event's detail, is never the end of the block.
 const BLOCK = /(?<=^|\n)[ \t]*```agent-autoloop[ \t]*\r?\n((?:[^\n]*\n)*?)[ \t]*```[ \t]*(?=\r?\n|$)/g;
@@ -79,10 +79,6 @@ export function promptFor(job: Job, contextFile: string) {
     "",
     "怎么结束这一轮：",
     `- 这些事要先征求决定：${askFirst.join("、")}。其余能自己处理的直接做完。定过的事不要再问。`,
-    "- 红线之外的判断（方案选型、排期、命名、范围取舍、要不要立一个后续任务等）自己定，不要开卡等人。" +
-      "但每个自己做的决定都要留痕两处：① 在任务目录的 执行日志.md 追加一行「决定：XXX，理由：XXX」；" +
-      '② 回执里加 "decided":[{"title":"一句话说定了什么","text":"理由和依据","key":"这件事的固定名字"}]，' +
-      "中台会记成一张已决记录卡（不打扰人、不阻塞），本人事后可查、可推翻。拿不准是不是红线时，按红线办（开卡）。",
     "- 不要停下来等回答。要问人就把问题写进回执、结束这一轮；回答来了会再派给你，接着这个会话。",
     "- 只有本人才能恢复的连接、登录或身份验证等阻塞：保留已完成的业务和未验收项，第一行写“待你处理：”加具体原因，" +
       "用 ask 说明需要本人做什么、恢复后怎么继续；about 写清只接着做剩余步骤，不重做已完成的业务。不把未验收说成已通过。",
@@ -107,7 +103,6 @@ export function promptFor(job: Job, contextFile: string) {
     `{"ask":[{"title":"一句话说要决定什么","text":"三行以内","options":["选项一","选项二"],"recommend":0,\
 "about":"留给接着干的自己：背景，每个选项具体怎么做","key":"这件事的固定名字"}],
  "notice":[{"title":"一句话","text":"非他亲自做不可的事：要他做什么"}],
- "decided":[{"title":"一句话说定了什么","text":"理由和依据","key":"这件事的固定名字"}],
  "resolve":[{"card":12,"reason":"在哪核实了已解决或本人已决定"}],
  "later":[{"key":"这次复查的固定名字","at":"带时区的时间，比如 2026-11-05T09:00:00+08:00",\
 "about":"到时候查什么、怎么算过"}]${emits}}`,
@@ -117,8 +112,6 @@ export function promptFor(job: Job, contextFile: string) {
       '确实要让他知道、但不用他做什么的 notice 才加 "fyi":true：它一样会推送，发完就结案，下一轮看不到。还没解决的事、没跑成的一轮不要加。',
     "- resolve 只结 open 里列出的卡片，要到原处核实过；一条里有几件事要全部核实才能结。" +
       "读不到依据、只是另一件事做成了，都不能算解决。还在等人的卡片不用重发，它一直开着。",
-    "- decided 记的是你自己定的、红线之外的决定：不打扰人、不阻塞，本人事后在已决记录里查。" +
-      "每个决定一条，title 说定了什么、text 说理由，key 用这件事的固定名字（同一件事重试时不重复记）。",
     '- 取消 waiting 里的复查：later 里写 {"key":"它的 key","cancel":true}，不写 at 和 about。',
   ].join("\n");
 }
