@@ -82,11 +82,41 @@ export async function poll(repo: string, dispatch = false) {
       })
       .filter((event) => event !== null);
   };
-  const [delivering, asking, unread, found] = await Promise.all([
+
+  // 冲突退回的 PR：还带着 deliver 标签，但 head 上有 delivery: failure（交付因合并冲突退回）。
+  // 这类 PR 和 findings 一样不会被 unacknowledged 捡到（那个要求摘掉 deliver），交付重跑又因冲突再退回。
+  // 单独发 conflict 事件给修复 agent：按 head sha 去重，修完推新提交后 sha 变了会自然重发。
+  // 分诊答案（伪冲突并集）已由交付轮写在 PR 评论里，修复 agent 读评论照改即可。
+  const conflicts = async () => {
+    const issues = await pagesTogether(repo, "issues?state=all&labels=deliver&per_page=100");
+    const prs = await Promise.all(
+      issues.filter((issue) => issue.pull_request).map((issue) => readTogether(repo, `pulls/${issue.number}`)),
+    );
+    const open = prs.filter((pr) => pr.state === "open" && !pr.merged_at);
+    const statuses = await Promise.all(
+      open.map((pr) => readTogether(repo, `commits/${pr.head.sha}/status?per_page=100`)),
+    );
+    return open
+      .map((pr, index) => {
+        const failure = statuses[index].statuses?.find(
+          (item: any) => item.context === "delivery" && item.state === "failure",
+        );
+        if (!failure) return null;
+        return {
+          id: `${repo}#${pr.number}:conflict:${pr.head.sha}`,
+          type: typeOf("conflict"),
+          subject: `${repo}#${pr.number}`,
+          link: pr.html_url as string,
+        };
+      })
+      .filter((event) => event !== null);
+  };
+  const [delivering, asking, unread, found, conflicted] = await Promise.all([
     labelled("deliver"),
     labelled("ask-owner"),
     dispatch ? unacknowledged() : [],
     dispatch ? findings() : [],
+    dispatch ? conflicts() : [],
   ]);
   const events = pendingEvents(repo, [...delivering, ...asking]);
   if (!dispatch) return events;
@@ -94,7 +124,7 @@ export async function poll(repo: string, dispatch = false) {
     ...event,
     type: typeOf(event.type === "pull_request.labeled" ? "pr" : "issue"),
   }));
-  return [...pending, ...unread, ...found];
+  return [...pending, ...unread, ...found, ...conflicted];
 }
 
 if (import.meta.main) {

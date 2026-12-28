@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { itemSubject } from "../../worker/contract.ts";
-import { createIO, gh, isGitHubHiccup, type DeliveryOptions } from "./github.ts";
+import { createIO, isGitHubHiccup, type DeliveryOptions } from "./github.ts";
 import {
   ChecksStillRunning,
   deliver,
@@ -43,6 +43,14 @@ function askedAt(context: Context) {
 }
 type HandoffResult = { text: string; exit?: 1 | 2; retry?: NonNullable<ReturnType<typeof retryHandoff>> };
 
+// 标签增删走 REST（io.api → gh api --method），不走 gh pr edit 的 GraphQL：
+// GraphQL 需要 read:org 作用域，token 缺它时 gh pr edit 会静默失败、标签摘不掉，
+// 交付退回的 PR 就永远卡在「带 deliver 标签但没人捡」的状态。REST 只需 repo 作用域。
+const setLabels = async (io: DeliveryIO, number: number, add: string[], remove: string[]) => {
+  for (const label of add) await io.api(`issues/${number}/labels`, { labels: [label] }, "POST").catch(() => {});
+  for (const label of remove) await io.api(`issues/${number}/labels/${label}`, undefined, "DELETE").catch(() => {});
+};
+
 async function handoff(
   repo: string,
   number: number,
@@ -63,8 +71,8 @@ async function handoff(
     if (current.auto_merge) await disableAuto(number, io);
     await status(io, head, "delivery", "failure", reason);
     // The owner hears only if no agent takes the return up within the half hour: the mark lets the hub's look find it then.
-    const awaited = notify && !hasLabel(current, "deliver-attended") ? ["--add-label", "deliver-attended"] : [];
-    gh(["pr", "edit", String(number), "--repo", repo, ...awaited, "--remove-label", "deliver,deliver-review"]);
+    const add = notify && !hasLabel(current, "deliver-attended") ? ["deliver-attended"] : [];
+    await setLabels(io, number, add, ["deliver", "deliver-review"]);
     await io.report?.("returned", head, { detail });
     return { text: `交付退回：${reason}`, exit: 1 };
   };
@@ -89,7 +97,7 @@ async function handoff(
         const dropped = pr.state === "closed" && !pr.merged_at;
         if (!dropped && unattendedFailure(pr.labels, latest)) {
           tellReturn(notify, repo, pr, head, latest.description, latest.id ?? latest.created_at);
-          gh(["pr", "edit", String(number), "--repo", repo, "--remove-label", "deliver-attended"]);
+          await setLabels(io, number, [], ["deliver-attended"]);
           return { text: "已转告无人领取的交付结果" };
         }
       }
@@ -98,7 +106,7 @@ async function handoff(
     if (pr.state === "closed" && !pr.merged_at) {
       io.cleanupReview?.(number);
       await status(io, head, "delivery", "failure", "合并请求已关闭，未合并或发布");
-      gh(["pr", "edit", String(number), "--repo", repo, "--remove-label", "deliver,deliver-review,deliver-attended"]);
+      await setLabels(io, number, [], ["deliver", "deliver-review", "deliver-attended"]);
       await io.report?.("returned", head, { detail: "closed" });
       return { text: "没事可做：合并请求已关闭", exit: 2 };
     }

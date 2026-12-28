@@ -457,7 +457,7 @@ test("a closed unmerged handoff records failure before clearing its queue labels
   assert.match(lastStatus("delivery").description, /已关闭/);
   assert.deepEqual(phases, ["returned"]);
   const called = readFileSync(calls, "utf8");
-  assert.ok(called.indexOf(`/statuses/${code}`) < called.indexOf("pr edit"));
+  assert.ok(called.indexOf(`/statuses/${code}`) < called.indexOf("labels/deliver"));
 });
 
 test("a check restarted after syncing main is saved under the synchronized head when GitHub fails", async (t) => {
@@ -745,10 +745,8 @@ appendFileSync(${JSON.stringify(notices)}, input + "\\n");
   // Nobody is told yet: the agent that handed it over gets the half hour to take it up.
   assert.equal(readFileSync(notices, "utf8"), "");
   const called = readFileSync(calls, "utf8");
-  assert.match(
-    called,
-    /pr edit 8 --repo example\/app --add-label deliver-attended --remove-label deliver,deliver-review/,
-  );
+  assert.match(called, /api repos\/example\/app\/issues\/8\/labels --method POST/);
+  assert.match(called, /issues\/8\/labels\/deliver --method DELETE/);
   assert.doesNotMatch(called, /pr ready/);
 });
 
@@ -795,7 +793,7 @@ appendFileSync(${JSON.stringify(notices)}, input + "\\n");
     /^example\/app 的「修登录页」被上线流程退回半小时了，交它的 Agent 一直没回来处理，需要你安排人接手。\n/,
   );
   assert.ok(sent.text.includes(`退回原因：${reason}`));
-  assert.match(readFileSync(calls, "utf8"), /pr edit 8 --repo example\/app --remove-label deliver-attended/);
+  assert.match(readFileSync(calls, "utf8"), /issues\/8\/labels\/deliver-attended --method DELETE/);
 
   // Merged but its release failed: still someone's to pick up.
   returned({ state: "closed", merged_at: "2026-11-12T11:59:00Z" }, 2);
