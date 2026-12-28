@@ -1,14 +1,14 @@
 // The delivery's way to GitHub: the signed-in `gh`, conditional ETag caching (304 = zero rate-limit cost), and bare
 // Git objects fetched into a scratch folder.
 import { execFile, execFileSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import type { DeliveryIO, DeliveryReport } from "./delivery.ts";
 import { parseIncludedHttp, readCached, writeCached } from "./etag.ts";
 import { createMergeLock } from "./merge-lock.ts";
-import { git, liveRelease, releaseRequired, REPO, resolveCommit, type Settings } from "./project.ts";
-import { triageInBare } from "./conflict.ts";
+import { DIFF, git, liveRelease, releaseRequired, REPO, resolveCommit, type Settings } from "./project.ts";
+import { triageInBare, type ConflictFileTriage } from "./conflict.ts";
 import { readSharedPolicy, reviewDelivery } from "./review.ts";
 import { ledger } from "./review-ledger.ts";
 import { cleanupReviewSession, defaultSessionDir } from "./review-sessions.ts";
@@ -252,6 +252,81 @@ export function createIO(repo: string, folder: string, options: DeliveryOptions 
       // 先确保 main 与 head 都在裸仓库里（fetchObjects 会跳过已存在的），再在裸仓库上分诊。
       fetchObjects(main, head);
       return triageInBare(git, bare, main, head);
+    },
+    /**
+     * 自动解决全伪冲突：纯 plumbing 在裸仓库的隔离 index 里构造合并提交（零检出、零工作区）。
+     * 算法：从 head 的树出发，叠加 main 独有的非冲突改动，冲突文件用分诊算好的并集覆盖；
+     * 合并提交的双亲是 [main, head]，head 分支推到它。只在分诊判定全部是「清单追加」伪冲突时调用。
+     * 返回新的 head commit sha；任何一步失败都抛出，由调用方退回给人。
+     */
+    async resolveConflicts(main: string, head: string, branch: string, files: ConflictFileTriage[]) {
+      fetchObjects(main, head);
+      const index = join(folder, `resolve-${head.slice(0, 12)}.idx`);
+      const scratch = join(folder, `resolve-${head.slice(0, 12)}`);
+      rmSync(index, { force: true });
+      rmSync(scratch, { recursive: true, force: true });
+      mkdirSync(scratch, { recursive: true });
+      const withIndex = (args: string[], input?: string) =>
+        execFileSync("git", args, {
+          cwd: bare,
+          encoding: "utf8",
+          timeout: 60000,
+          input,
+          env: { ...process.env, GIT_INDEX_FILE: index },
+        }).trim();
+      try {
+        const base = git(bare, "merge-base", main, head);
+        // 从 head 的树出发：head 的改动（含非冲突文件）全部保留。
+        withIndex(["read-tree", `${head}^{tree}`]);
+        // 分诊给出的冲突文件路径 → 并集内容。
+        const union = new Map(files.map((file) => [file.path, file]));
+        // main 相对 base 改过的文件、head 相对 base 改过的文件。
+        const changed = (from: string, to: string) =>
+          git(bare, "diff", ...DIFF, "--name-only", "-z", from, to, "--")
+            .split("\0")
+            .filter(Boolean);
+        const mainChanged = changed(base, main);
+        const headChanged = new Set(changed(base, head));
+        // 只 main 改过、head 没碰的文件：取 main 的版本（这些不构成冲突，main 的改动要保留）。
+        for (const path of mainChanged) {
+          if (headChanged.has(path)) continue;
+          const mode = git(bare, "ls-tree", main, "--", path).split(/\s+/)[0];
+          const blob = git(bare, "rev-parse", `${main}:${path}`);
+          withIndex(["update-index", "--cacheinfo", `${mode},${blob},${path}`]);
+        }
+        // 两侧都改过的文件：分诊判定为伪冲突的用并集；其余（理论上不该出现，分诊已保证全伪）保守抛出。
+        for (const path of mainChanged) {
+          if (!headChanged.has(path)) continue;
+          const file = union.get(path);
+          if (!file || file.kind !== "append") throw new Error(`文件 ${path} 不是分诊认可的伪冲突，不能自动解决`);
+          const mode = git(bare, "ls-tree", head, "--", path).split(/\s+/)[0];
+          const blob = withIndex(["hash-object", "-w", "--stdin"], file.merged);
+          withIndex(["update-index", "--cacheinfo", `${mode},${blob},${path}`]);
+        }
+        const tree = withIndex(["write-tree"]);
+        const merged = withIndex([
+          "commit-tree",
+          tree,
+          "-p",
+          main,
+          "-p",
+          head,
+          "-m",
+          "merge: 自动并入 main（清单追加伪冲突已解决）",
+        ]);
+        // 把合并提交推到 head 分支：走裸仓库的 origin 远端（它的 URL 受 git insteadOf 约束，测试里可指向本地目录），
+        // 生产环境由 git 的凭据系统（gh 登录的 credential helper）提供 token。
+        execFileSync("git", ["push", "origin", `${merged}:refs/heads/${branch}`], {
+          cwd: bare,
+          encoding: "utf8",
+          timeout: 60000,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        return merged;
+      } finally {
+        rmSync(index, { force: true });
+        rmSync(scratch, { recursive: true, force: true });
+      }
     },
     ...(mergeLock && {
       withMergeLock: <T>(fn: () => Promise<T>) => mergeLock(fn, { deadline: started + LONGEST_WAIT }),

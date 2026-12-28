@@ -1045,3 +1045,68 @@ test("enableAuto falls back to direct squash merge when GitHub GraphQL reports u
   assert.match(called, /pr merge 8 --repo example\/app --auto --squash/);
   assert.match(called, /api repos\/example\/app\/pulls\/8\/merge --method PUT/);
 });
+
+test("resolveConflicts merges main into a pseudo-conflicted head branch and pushes the resolution", async () => {
+  // 独立的本地远端：main 与 head 各自往同一清单追加条目（伪冲突），head 还改了一个 main 没碰的文件。
+  const remoteDir = join(root, "resolve-remote");
+  const resolveConfig = join(root, "resolve-gitconfig");
+  writeFileSync(
+    resolveConfig,
+    `[url "file://${remoteDir}"]\n\tinsteadOf = https://github.com/example/app.git\n[user]\n\tname = t\n\temail = t@t\n`,
+  );
+  mkdirSync(join(remoteDir, "scripts"), { recursive: true });
+  const rgit = (...args: string[]) =>
+    execFileSync("git", args, { cwd: remoteDir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  rgit("init", "-q", "-b", "main");
+  writeFileSync(join(remoteDir, "scripts", "run-tests.sh"), '#!/usr/bin/env bash\nTESTS="base-test"\n');
+  writeFileSync(join(remoteDir, "docs.md"), "doc\n");
+  rgit("add", "-A");
+  rgit("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base");
+  // main 侧：清单追加 main-added，docs.md 也改（main 独有的非冲突改动，必须保留）。
+  writeFileSync(join(remoteDir, "scripts", "run-tests.sh"), '#!/usr/bin/env bash\nTESTS="base-test main-added"\n');
+  writeFileSync(join(remoteDir, "docs.md"), "main-doc\n");
+  rgit("commit", "-aqm", "main advances");
+  const mainSha = rgit("rev-parse", "HEAD");
+  // head 侧：从 base 拉出，清单追加 head-added，并新增一个 main 没碰的文件（head 独有改动，必须保留）。
+  rgit("checkout", "-qb", "head", "HEAD~1");
+  writeFileSync(join(remoteDir, "scripts", "run-tests.sh"), '#!/usr/bin/env bash\nTESTS="base-test head-added"\n');
+  writeFileSync(join(remoteDir, "newfile.txt"), "head-only\n");
+  rgit("add", "-A");
+  rgit("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "head side");
+  const headSha = rgit("rev-parse", "HEAD");
+  rgit("checkout", "-q", "main");
+
+  // 用指向上面远端的 gitconfig 跑 resolveConflicts：fetch/push 都走 insteadOf 落到本地目录。
+  const savedConfig = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = resolveConfig;
+  try {
+    const folder = join(root, "resolve-io");
+    mkdirSync(folder);
+    const io = createIO("example/app", folder);
+    const merged = await io.resolveConflicts!(mainSha, headSha, "head", [
+      {
+        path: "scripts/run-tests.sh",
+        kind: "append",
+        merged: '#!/usr/bin/env bash\nTESTS="base-test main-added head-added"\n',
+        added: ["head-added"],
+      },
+    ]);
+    // 合并提交推到了 head 分支：远端的 head 分支现在指向合并提交。
+    assert.equal(rgit("rev-parse", "head"), merged);
+    // 合并提交的双亲是 [main, head]。
+    const parents = rgit("rev-parse", `${merged}^@`).split("\n");
+    assert.deepEqual(parents.sort(), [headSha, mainSha].sort());
+    // 清单文件是并集（双方的新增都在）。
+    const tests = rgit("show", `${merged}:scripts/run-tests.sh`);
+    assert.match(tests, /base-test main-added head-added/);
+    // main 独有的非冲突改动保留。
+    assert.equal(rgit("show", `${merged}:docs.md`), "main-doc");
+    // head 独有的改动保留。
+    assert.equal(rgit("show", `${merged}:newfile.txt`), "head-only");
+    // main 和 head 都是合并提交的祖先（GitHub 据此认为冲突已解决）。
+    rgit("merge-base", "--is-ancestor", mainSha, merged);
+    rgit("merge-base", "--is-ancestor", headSha, merged);
+  } finally {
+    process.env.GIT_CONFIG_GLOBAL = savedConfig;
+  }
+});

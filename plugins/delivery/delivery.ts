@@ -2,7 +2,7 @@
 // rather than trusting its own last response, and a failure is left for the hub's retry to pick up where it stands.
 import { settings, type Live, type Settings } from "./project.ts";
 import type { Finding, Reviewed } from "./review.ts";
-import type { ConflictTriageResult } from "./conflict.ts";
+import type { ConflictFileTriage, ConflictTriageResult } from "./conflict.ts";
 import {
   awaitingReplacement,
   checkWindow,
@@ -39,6 +39,9 @@ export type DeliveryIO = CheckIO & {
    *  全伪冲突返回 allAppend=true 附每个文件的并集内容；有真冲突返回 allAppend=false。
    *  由 createIO 实现（它能访问裸仓库）；不实现或算不出时返回 null，调用方照旧退回给人。 */
   triageConflict?(main: string, head: string): Promise<ConflictTriageResult>;
+  /** 自动解决全伪冲突：把分诊算好的并集并进 head 分支并推送，返回新的 head commit sha。
+   *  只在分诊判定全部是「清单追加」伪冲突时调用；失败抛出，由调用方退回给人。 */
+  resolveConflicts?(main: string, head: string, branch: string, files: ConflictFileTriage[]): Promise<string>;
 };
 export type DeliveryPhase =
   | "accepted"
@@ -78,10 +81,17 @@ export class DeliverySuperseded extends Error {}
  * 指向它；接手方（开发轮/修复轮）读评论照答案改 head 分支即可，不用从头解冲突。
  * 有真冲突时退回说明附每个文件的判定（真冲突看 hunks，伪冲突附并集）。
  * 分诊不可用或算不出时，退回最原始的说明（和没有分诊时一样）。
- * 不检出 PR 代码：分诊只读裸仓库对象（merge-tree/cat-file），答案经 GitHub REST 写评论，
- * 遵守交付插件「bare-store only」的安全边界。
+ * 不检出 PR 代码：分诊只读裸仓库对象（merge-tree/cat-file）。全伪冲突时自动把并集并进 head 分支
+ * 并推送（裸仓库隔离 index 里纯 plumbing 构造合并提交，零检出），返回新的 head commit sha 让交付继续；
+ * 有真冲突或自动解决失败时退回给人。遵守交付插件「bare-store only」的安全边界（不碰 PR 工作区）。
  */
-async function conflictRefusal(io: DeliveryIO, repo: string, number: number, head: string): Promise<DeliveryRefusal> {
+async function conflictRefusal(
+  io: DeliveryIO,
+  repo: string,
+  number: number,
+  head: string,
+  branch: string,
+): Promise<{ resolved: string } | DeliveryRefusal> {
   const plain = "改动与 main 有合并冲突，请先解决后重新交付。";
   if (!io.triageConflict) return new DeliveryRefusal(plain, head);
   let main: string;
@@ -99,24 +109,35 @@ async function conflictRefusal(io: DeliveryIO, repo: string, number: number, hea
   if (!result) return new DeliveryRefusal(plain, head);
 
   if (result.allAppend) {
-    // 全伪冲突：把完整并集答案写进 PR comment（不截断），退回说明指向它。
-    const lines = result.files.map(
-      (f) => `### ${f.path}\n新增条目：${f.added.join("、") || "（无）"}\n\n\`\`\`\n${f.merged.trimEnd()}\n\`\`\``,
-    );
-    const comment = [
-      `## 冲突分诊：全部 ${result.files.length} 个冲突文件都是「双方追加同一清单」的伪冲突`,
-      "",
-      "并集答案如下（以 main 为基准，接入 PR 分支的新增条目）。照此改 head 分支后重打 deliver 标签即可自动合并：",
-      "",
-      lines.join("\n\n"),
-    ].join("\n");
-    try {
-      await io.api(`issues/${number}/comments`, { body: comment }, "POST");
-    } catch {
-      /* comment 写失败不阻塞退回，答案仍在退回说明里 */
+    // 全伪冲突：自动把并集并进 head 分支并推送，交付从新的 head 继续，不退回给人。
+    if (!io.resolveConflicts) {
+      // 没有自动解决能力（测试桩等）：照旧写评论退回。
+      const lines = result.files.map(
+        (f) => `### ${f.path}\n新增条目：${f.added.join("、") || "（无）"}\n\n\`\`\`\n${f.merged.trimEnd()}\n\`\`\``,
+      );
+      const comment = [
+        `## 冲突分诊：全部 ${result.files.length} 个冲突文件都是「双方追加同一清单」的伪冲突`,
+        "",
+        "并集答案如下（以 main 为基准，接入 PR 分支的新增条目）。照此改 head 分支后重打 deliver 标签即可自动合并：",
+        "",
+        lines.join("\n\n"),
+      ].join("\n");
+      try {
+        await io.api(`issues/${number}/comments`, { body: comment }, "POST");
+      } catch {
+        /* comment 写失败不阻塞退回，答案仍在退回说明里 */
+      }
+      const detail = `冲突分诊：${result.files.length} 个文件全是清单追加伪冲突，完整并集答案已写在 PR 评论里，照改 head 分支即可。`;
+      return new DeliveryRefusal(`${plain}\n${detail}`, head);
     }
-    const detail = `冲突分诊：${result.files.length} 个文件全是清单追加伪冲突，完整并集答案已写在 PR 评论里，照改 head 分支即可。`;
-    return new DeliveryRefusal(`${plain}\n${detail}`, head);
+    try {
+      const resolved = await io.resolveConflicts(main, head, branch, result.files);
+      return { resolved };
+    } catch {
+      /* 自动解决失败（推送被拒、合并出意外等）：退回给人，说明里附分诊结论。 */
+      const detail = `冲突分诊：${result.files.length} 个文件全是清单追加伪冲突，但自动解决失败，请人工处理。`;
+      return new DeliveryRefusal(`${plain}\n${detail}`, head);
+    }
   }
   // 有真冲突：附每个文件的判定，真冲突的看 hunks。
   const lines = result.files.map((f) =>
@@ -223,8 +244,21 @@ async function synced(number: number, head: string, base: string, io: DeliveryIO
   }
 }
 
+/** 全伪冲突已被自动解决并推到 head 分支：head 变了，交付要从新的 head 重新开始（审查、检查、合并）。 */
+export class DeliveryResolved extends Error {
+  readonly head: string;
+
+  constructor(head: string) {
+    super(`伪冲突已自动解决，head 更新为 ${head.slice(0, 12)}，重新交付`);
+    this.head = head;
+  }
+}
+
 async function ensureConflictFree(pr: any, head: string, io: DeliveryIO, repo: string, number: number) {
-  if (pr.mergeable === false || pr.mergeable_state === "dirty") throw await conflictRefusal(io, repo, number, head);
+  if (pr.mergeable !== false && pr.mergeable_state !== "dirty") return;
+  const outcome = await conflictRefusal(io, repo, number, head, pr.head.ref);
+  if ("resolved" in outcome) throw new DeliveryResolved(outcome.resolved);
+  throw outcome;
 }
 
 function ensureOpen(pr: any, head: string, changed: string) {
@@ -314,7 +348,20 @@ export async function deliver(
     throw new DeliveryRefusal(reason, head);
   };
   const prepare = async (inLock: boolean): Promise<Prepared | Delivered | "restart" | "done"> => {
-    await ensureConflictFree(pr, head, io, repo, number);
+    try {
+      await ensureConflictFree(pr, head, io, repo, number);
+    } catch (error) {
+      // 全伪冲突已自动解决并推到 head 分支：重读 PR 拿新 head，本轮从新 head 重新开始（审查、检查、合并）。
+      if (error instanceof DeliveryResolved) {
+        pr = await io.api(`pulls/${number}`);
+        if (pr.merged_at) return "done";
+        head = pr.head.sha;
+        io.checkRerun = { head, began };
+        await status(io, head, "delivery", "pending", "伪冲突已自动解决，正在审查、检查和核实发布");
+        return "restart";
+      }
+      throw error;
+    }
     let base = (await io.api("git/ref/heads/main")).object.sha;
     const check = checkWindow(head, io);
     const prior = prechecked;
@@ -425,7 +472,20 @@ export async function deliver(
         pr = await io.api(`pulls/${number}`);
         if (pr.merged_at) return "done";
         ensureOpen(pr, head, "检查期间提交变了，等待重新交付");
-        await ensureConflictFree(pr, head, io, repo, number);
+        try {
+          await ensureConflictFree(pr, head, io, repo, number);
+        } catch (error) {
+          // 检查期间又出现伪冲突并被自动解决：head 变了，回到 prepare 用新 head 重来。
+          if (error instanceof DeliveryResolved) {
+            pr = await io.api(`pulls/${number}`);
+            if (pr.merged_at) return "done";
+            head = pr.head.sha;
+            io.checkRerun = { head, began };
+            await stopAuto();
+            return "restart";
+          }
+          throw error;
+        }
         const present = labels(pr);
         if (!present.has("deliver")) {
           await stopAuto();
