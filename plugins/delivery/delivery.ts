@@ -2,6 +2,7 @@
 // rather than trusting its own last response, and a failure is left for the hub's retry to pick up where it stands.
 import { settings, type Live, type Settings } from "./project.ts";
 import type { Finding, Reviewed } from "./review.ts";
+import type { ConflictTriageResult } from "./conflict.ts";
 import {
   awaitingReplacement,
   checkWindow,
@@ -34,6 +35,10 @@ export type DeliveryIO = CheckIO & {
   cleanupReview?(number: number): void;
   reviewStatus?: string;
   report?: DeliveryReport;
+  /** 冲突分诊：PR 与 main 冲突时，在裸仓库上逐冲突文件判断是否「双方纯追加同一清单」的伪冲突。
+   *  全伪冲突返回 allAppend=true 附每个文件的并集内容；有真冲突返回 allAppend=false。
+   *  由 createIO 实现（它能访问裸仓库）；不实现或算不出时返回 null，调用方照旧退回给人。 */
+  triageConflict?(main: string, head: string): Promise<ConflictTriageResult>;
 };
 export type DeliveryPhase =
   | "accepted"
@@ -65,6 +70,63 @@ export class DeliveryRefusal extends Error {
 }
 
 export class DeliverySuperseded extends Error {}
+
+/**
+ * 冲突退回说明：PR 与 main 冲突时，先在裸仓库上分诊每个冲突文件。
+ * 全是「双方纯追加同一清单」的伪冲突时，把每个文件的完整并集答案写进 PR comment
+ * （GitHub issues/N/comments，不截断——commit status 只容得下 140 字符），退回说明
+ * 指向它；接手方（开发轮/修复轮）读评论照答案改 head 分支即可，不用从头解冲突。
+ * 有真冲突时退回说明附每个文件的判定（真冲突看 hunks，伪冲突附并集）。
+ * 分诊不可用或算不出时，退回最原始的说明（和没有分诊时一样）。
+ * 不检出 PR 代码：分诊只读裸仓库对象（merge-tree/cat-file），答案经 GitHub REST 写评论，
+ * 遵守交付插件「bare-store only」的安全边界。
+ */
+async function conflictRefusal(io: DeliveryIO, repo: string, number: number, head: string): Promise<DeliveryRefusal> {
+  const plain = "改动与 main 有合并冲突，请先解决后重新交付。";
+  if (!io.triageConflict) return new DeliveryRefusal(plain, head);
+  let main: string;
+  try {
+    main = (await io.api("git/ref/heads/main")).object.sha;
+  } catch {
+    return new DeliveryRefusal(plain, head);
+  }
+  let result: ConflictTriageResult;
+  try {
+    result = await io.triageConflict(main, head);
+  } catch {
+    return new DeliveryRefusal(plain, head);
+  }
+  if (!result) return new DeliveryRefusal(plain, head);
+
+  if (result.allAppend) {
+    // 全伪冲突：把完整并集答案写进 PR comment（不截断），退回说明指向它。
+    const lines = result.files.map(
+      (f) => `### ${f.path}\n新增条目：${f.added.join("、") || "（无）"}\n\n\`\`\`\n${f.merged.trimEnd()}\n\`\`\``,
+    );
+    const comment = [
+      `## 冲突分诊：全部 ${result.files.length} 个冲突文件都是「双方追加同一清单」的伪冲突`,
+      "",
+      "并集答案如下（以 main 为基准，接入 PR 分支的新增条目）。照此改 head 分支后重打 deliver 标签即可自动合并：",
+      "",
+      lines.join("\n\n"),
+    ].join("\n");
+    try {
+      await io.api(`issues/${number}/comments`, { body: comment }, "POST");
+    } catch {
+      /* comment 写失败不阻塞退回，答案仍在退回说明里 */
+    }
+    const detail = `冲突分诊：${result.files.length} 个文件全是清单追加伪冲突，完整并集答案已写在 PR 评论里，照改 head 分支即可。`;
+    return new DeliveryRefusal(`${plain}\n${detail}`, head);
+  }
+  // 有真冲突：附每个文件的判定，真冲突的看 hunks。
+  const lines = result.files.map((f) =>
+    f.kind === "append"
+      ? `- ${f.path}：伪冲突（清单追加），并集已算好`
+      : `- ${f.path}：真冲突（需人工解，看冲突 hunks）`,
+  );
+  const detail = `冲突分诊：${result.files.filter((f) => f.kind === "real").length} 个文件需人工解，其余为清单追加伪冲突：\n${lines.join("\n")}`;
+  return new DeliveryRefusal(`${plain}\n${detail}`, head);
+}
 
 /** GitHub has the full check and it is going: only GitHub's own time limits end it, so outlasting a round isn't a failure. */
 export class ChecksStillRunning extends Error {
@@ -161,9 +223,8 @@ async function synced(number: number, head: string, base: string, io: DeliveryIO
   }
 }
 
-function ensureConflictFree(pr: any, head: string) {
-  if (pr.mergeable === false || pr.mergeable_state === "dirty")
-    throw new DeliveryRefusal("改动与 main 有合并冲突，请先解决后重新交付。", head);
+async function ensureConflictFree(pr: any, head: string, io: DeliveryIO, repo: string, number: number) {
+  if (pr.mergeable === false || pr.mergeable_state === "dirty") throw await conflictRefusal(io, repo, number, head);
 }
 
 function ensureOpen(pr: any, head: string, changed: string) {
@@ -253,7 +314,7 @@ export async function deliver(
     throw new DeliveryRefusal(reason, head);
   };
   const prepare = async (inLock: boolean): Promise<Prepared | Delivered | "restart" | "done"> => {
-    ensureConflictFree(pr, head);
+    await ensureConflictFree(pr, head, io, repo, number);
     let base = (await io.api("git/ref/heads/main")).object.sha;
     const check = checkWindow(head, io);
     const prior = prechecked;
@@ -364,7 +425,7 @@ export async function deliver(
         pr = await io.api(`pulls/${number}`);
         if (pr.merged_at) return "done";
         ensureOpen(pr, head, "检查期间提交变了，等待重新交付");
-        ensureConflictFree(pr, head);
+        await ensureConflictFree(pr, head, io, repo, number);
         const present = labels(pr);
         if (!present.has("deliver")) {
           await stopAuto();

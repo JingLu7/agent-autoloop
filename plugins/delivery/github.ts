@@ -8,6 +8,7 @@ import type { DeliveryIO, DeliveryReport } from "./delivery.ts";
 import { parseIncludedHttp, readCached, writeCached } from "./etag.ts";
 import { createMergeLock } from "./merge-lock.ts";
 import { git, liveRelease, releaseRequired, REPO, resolveCommit, type Settings } from "./project.ts";
+import { triageInBare } from "./conflict.ts";
 import { readSharedPolicy, reviewDelivery } from "./review.ts";
 import { ledger } from "./review-ledger.ts";
 import { cleanupReviewSession, defaultSessionDir } from "./review-sessions.ts";
@@ -247,6 +248,11 @@ export function createIO(repo: string, folder: string, options: DeliveryOptions 
     reviewStatus: options.reviewStatus,
     report: options.report,
     now: Date.now,
+    async triageConflict(main: string, head: string) {
+      // 先确保 main 与 head 都在裸仓库里（fetchObjects 会跳过已存在的），再在裸仓库上分诊。
+      fetchObjects(main, head);
+      return triageInBare(git, bare, main, head);
+    },
     ...(mergeLock && {
       withMergeLock: <T>(fn: () => Promise<T>) => mergeLock(fn, { deadline: started + LONGEST_WAIT }),
     }),
